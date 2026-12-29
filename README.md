@@ -22,7 +22,7 @@ npm run lint
 npm run build
 ```
 
-`npm test` needs git installed. The two `tests/parity*.test.ts` files run the same scripts through the simulator and through real git, in temporary folders, and compare them after every command.
+`npm test` needs git installed. The `tests/parity*.test.ts` files run the same scripts through the simulator and through real git, in temporary folders, and compare them after every command.
 
 ## Where things are
 
@@ -45,6 +45,6 @@ Append an entry to `problems.ts`. `seed` builds the broken repository from ordin
 
 ## Limits of the simulator
 
-It covers 62 git commands with their common options, including worktrees, submodules, interactive rebase, `git add -p`, hooks and the commands underneath. The terminal has folders, pipes, `$( )` and a small set of shell tools.
+It covers 78 git commands with their common and many of their rarer options, including worktrees, submodules, interactive rebase, `git add -p`, shallow clones, bundles, archives, `git filter-repo`, hooks and the commands underneath. The terminal has folders, pipes, `$( )`, loops, functions, background jobs and a small set of shell tools.
 
-It does not have shell loops, background jobs, or every option of every command. When an option is missing, the terminal says so. Commit hashes are made up, while file and folder hashes are the real ones. Shallow and partial clones, `git bundle`, `git archive` and `git filter-repo` appear in the cheat sheet only.
+Git has hundreds of options, and not every one is here. When one is missing, the terminal says so. Signing commits is one example, because there is no key. The terminal holds one project at a time. Commit hashes are made up, while file and folder hashes are the real ones. A `git archive` file can be opened with `tar` and `unzip` in this terminal, not outside it.

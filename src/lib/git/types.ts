@@ -9,6 +9,8 @@ export interface Commit {
   tree: Tree;
   time: number;
   author: string;
+  /** Only when it is not the made-up address that goes with the name. */
+  email?: string;
 }
 
 export type Head =
@@ -21,10 +23,11 @@ export interface Conflict {
   theirs?: string;
 }
 
-/** One line of a rebase to-do list. Cherry-pick and revert only use "pick". */
+/** One line of a rebase to-do list. Cherry-pick and revert only use "pick". Lines without a commit have an empty id. */
 export interface Pick {
-  action: "pick" | "reword" | "edit" | "squash" | "fixup" | "drop";
+  action: "pick" | "reword" | "edit" | "squash" | "fixup" | "drop" | "exec" | "break" | "update-ref";
   id: string;
+  text?: string;
 }
 
 /** A multi-step operation that is waiting for the user. */
@@ -45,6 +48,14 @@ export type Operation =
       /** For merge commits: which parent to compare with, from 1. */
       mainline?: number;
       noCommit?: boolean;
+      favor?: "ours" | "theirs";
+      signoff?: boolean;
+      /** Keep commits that turn out to change nothing. */
+      empty?: boolean;
+      /** Rebase only: copy commits even when nothing below them moved. */
+      force?: boolean;
+      /** Rebase --update-refs: branches to move along at the end. */
+      refs?: Record<string, string>;
       /** cherry-pick -x: note the origin in the message. */
       note?: boolean;
       /** Rebase only: the branch to move once every commit is replayed. */
@@ -52,6 +63,8 @@ export type Operation =
     };
 
 export interface StashEntry {
+  /** The commit that holds it, so git show can read it. */
+  id: string;
   /** The staging area at the time, for pop --index. */
   index: Tree;
   message: string;
@@ -63,6 +76,9 @@ export interface StashEntry {
 export interface Hosted {
   branches: Record<string, string>;
   tags: Record<string, string>;
+  /** Anything else a server offers, such as pull/123/head. */
+  refs?: Record<string, string>;
+  notes?: Record<string, string>;
 }
 
 /** A file git asked the user to edit, and what to do once it is saved. */
@@ -71,12 +87,17 @@ export interface Editor {
   text: string;
   resume:
     | { type: "commit" | "tag"; argv: string[] }
-    | { type: "todo"; upstream: string | null; onto: string | null }
+    | { type: "todo"; upstream: string | null; onto: string | null; opts?: { favor?: "ours" | "theirs"; force?: boolean } }
+    | { type: "edit-todo" }
     | { type: "reword" };
 }
 
 /** `git add -p` waiting for an answer about one hunk. */
 export interface PatchPrompt {
+  mode: "stage" | "unstage" | "discard" | "stash";
+  /** For a stash: its message, and the files it will hold. */
+  message: string;
+  taken: Tree;
   files: string[];
   /** Hunks left in the first file. Each is a list of change-block numbers. */
   hunks: number[][];
@@ -95,7 +116,7 @@ export interface Checkout {
   previous: string | null;
   /** Newest first, so index n is HEAD@{n}. */
   reflog: { id: string; message: string }[];
-  bisect: { bad: string | null; good: string[]; start: Head } | null;
+  bisect: { bad: string | null; good: string[]; start: Head; skip?: string[]; log?: string[] } | null;
   /** Folders made with mkdir, which git itself does not see. */
   dirs: string[];
   /** Folders kept by sparse-checkout, or null when everything is. */
@@ -114,7 +135,7 @@ export interface Repo extends Checkout {
   /** True when the user has moved up out of the project. */
   atHome: boolean;
   /** The other worktrees, by folder name. The current one lives in this object. */
-  others: Record<string, Checkout & { missing?: boolean }>;
+  others: Record<string, Checkout & { missing?: boolean; /** The reason given to git worktree lock. */ locked?: string }>;
   /** Where `git init` or `git clone` ran. */
   mainDir: string;
   editor: Editor | null;
@@ -130,6 +151,8 @@ export interface Repo extends Checkout {
   vars: Record<string, string>;
   /** What is left of a command line while git waits for the editor. */
   pending: Statement[];
+  funcs: Record<string, Statement[]>;
+  jobs: Job[];
   initialized: boolean;
   /** Object store, shared with the hosted remotes. */
   commits: Record<string, Commit>;
@@ -143,8 +166,27 @@ export interface Repo extends Checkout {
   /** Pretend servers, keyed by URL. */
   hosted: Record<string, Hosted>;
   stash: StashEntry[];
+  autostash: StashEntry | null;
+  fetchHead: string | null;
+  /** The oldest commits of a shallow clone, with the parents that were left behind. */
+  shallow: Record<string, string[]>;
   config: Record<string, string>;
   clock: number;
+}
+
+/** A command started with &. It keeps the folder and variables it began with. */
+export interface Job {
+  id: number;
+  pid: number;
+  text: string;
+  body: Statement[];
+  /** Typed lines until it ends by itself. */
+  left: number;
+  dir: string;
+  cwd: string;
+  atHome: boolean;
+  vars: Record<string, string>;
+  funcs: Record<string, Statement[]>;
 }
 
 export type Tone = "err" | "add" | "del" | "dim" | "strong" | "cmd";

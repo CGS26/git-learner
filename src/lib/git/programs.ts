@@ -1,7 +1,9 @@
 import { toLines } from "./diff";
 import { COMMANDS, Out } from "./commands";
-import { MORE, toPattern } from "./commands-more";
+import { MORE } from "./commands-more";
+import { openArchive, RARE } from "./commands-rare";
 import { allFiles, deleteFile, isFolder, locate, readFile, writeFile } from "./files";
+import { toPattern } from "./history";
 import { enterWorktree, normalize } from "./repo";
 import { GitError, type Repo } from "./types";
 
@@ -22,12 +24,18 @@ export const HELP: [string, string, string][] = [
   ["After a pipe, as in git log | grep fix", "grep", "grep [-invcq] <text>  keep matching lines"],
   ["After a pipe, as in git log | grep fix", "head", "head -n 5, tail -n 5  keep the first or last lines"],
   ["After a pipe, as in git log | grep fix", "wc", "wc -l                 count lines"],
-  ["After a pipe, as in git log | grep fix", "sort", "sort, uniq, cut, sed, tr, tee, xargs"],
+  ["After a pipe, as in git log | grep fix", "sort", "sort, uniq, cut, sed, awk, tr, tee, nl, xargs"],
+  ["Loops and scripts", "for", "for b in one two; do git branch $b; done"],
+  ["Loops and scripts", "while", "git branch | while read b; do echo $b; done"],
+  ["Loops and scripts", "if", "if git diff --quiet; then echo clean; fi"],
+  ["Loops and scripts", "seq", "seq 1 5, {1..5}, $((2 + 3)), name() { ...; }, case, ( )"],
+  ["In the background", "jobs", "git fetch &           run it and keep typing (jobs, wait, fg, kill %1)"],
+  ["Other", "find", "find . -name '*.js'  look for files by name"],
   ["Other", "clear", "clear                empty the screen"],
   ["Other", "git", "git help             list the git commands"],
 ];
 
-const HIDDEN = ["tail", "uniq", "cut", "sed", "tr", "tee", "xargs", "less", "printf", "rmdir", "nano", "vim", "code", "help", "true", "false", "test"];
+const HIDDEN = ["tail", "uniq", "cut", "sed", "tr", "tee", "xargs", "less", "printf", "rmdir", "nano", "vim", "code", "help", "true", "false", "test", "awk", "nl", "tar", "unzip", "wait", "fg", "kill", "sleep", "until", "basename", "dirname"];
 export const PROGRAMS = [...HELP.map(([, name]) => name), ...HIDDEN];
 
 /** Do something with a path, which may lead into another worktree. */
@@ -105,7 +113,8 @@ type Program = (r: Repo, args: string[], out: Out) => void;
 /** Lines to work on: the named files, or whatever came through the pipe. */
 function source(r: Repo, files: string[], out: Out, who: string): string[] {
   if (files.length) return files.flatMap((f) => toLines(read(r, f, who)));
-  if (out.stdin) return out.stdin;
+  // Taken out, so a loop around this command does not read the same lines again.
+  if (out.stdin) return out.stdin.splice(0);
   throw new GitError(`${who}: name a file, or send it something with a pipe: git log --oneline | ${who} ...`);
 }
 
@@ -138,6 +147,62 @@ function sed(r: Repo, args: string[], out: Out) {
   };
   if (inPlace) return files.forEach((f) => save(r, f, normalize(change(toLines(read(r, f, "sed"))).join("\n"))));
   change(source(r, files, out, "sed")).forEach((l) => out.say(l));
+}
+
+/** awk '/text/ {print $1, $NF}', which covers most one-liners. */
+function awk(r: Repo, args: string[], out: Out) {
+  const { flags, rest } = options(args, "F");
+  const [script = "", ...files] = rest;
+  const parts = /^\s*(?:\/(.*)\/|(?:\$(\w+)|NR)\s*([=!<>]=|[<>~])\s*("[^"]*"|\/.*\/|\d+))?\s*(?:\{\s*print\s*([^{}]*?);?\s*\})?\s*$/.exec(script);
+  if (!parts || !script.trim()) throw new GitError("awk: this terminal knows awk '{print $1, $2}' and awk '/text/ {print $1}'");
+  const [, pattern, field, sign, value = "", print = ""] = parts;
+  source(r, files, out, "awk").forEach((line, i) => {
+    const fields = flags.F ? line.split(flags.F) : line.trim().split(/\s+/);
+    const get = (name: string) => (name === "0" ? line : (fields[(name === "NF" ? fields.length : Number(name)) - 1] ?? ""));
+    if (pattern !== undefined && !toPattern(pattern, {}).test(line)) return;
+    if (sign) {
+      const left = field ? get(field) : String(i + 1);
+      const right = value.slice(...(/^\d/.test(value) ? [0] : [1, -1]));
+      const order = /^\d/.test(value) ? Number(left) - Number(right) : left < right ? -1 : Number(left > right);
+      const hit = { "==": !order, "!=": !!order, "<": order < 0, ">": order > 0, "<=": order <= 0, ">=": order >= 0, "~": sign === "~" && toPattern(right, {}).test(left) }[sign];
+      if (!hit) return;
+    }
+    const groups = print ? print.match(/(?:"[^"]*"|[^,"])+/g)! : ["$0"];
+    out.say(groups.map((g) => (g.match(/"[^"]*"|\$\w+|NR|NF/g) ?? []).map((x) => (x[0] === '"' ? x.slice(1, -1).replaceAll("\\t", "\t") : x === "NR" ? String(i + 1) : x === "NF" ? String(fields.length) : get(x.slice(1)))).join("")).join(" "));
+  });
+}
+
+const fail = (message: string): never => {
+  throw new GitError(message);
+};
+
+function unpack(r: Repo, tree: Record<string, string>, dir: string) {
+  at(r, dir, (repo, path) => {
+    for (const [p, text] of Object.entries(tree)) writeFile(repo, path ? `${path}/${p}` : p, text);
+  });
+}
+
+function find(r: Repo, args: string[], out: Out) {
+  const from = args[0] && !args[0].startsWith("-") ? args.shift()!.replace(/(.)\/$/, "$1") : ".";
+  let name = "*";
+  let type = "";
+  while (args.length) {
+    const flag = args.shift();
+    if (flag === "-name") name = args.shift() ?? "*";
+    else if (flag === "-type") type = args.shift() ?? "";
+    else throw new GitError(`find: this terminal knows -name and -type, not ${flag}`);
+  }
+  const fits = new RegExp(`^${name.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`);
+  at(r, from, (repo, path) => {
+    if (!isFolder(repo, path) && readFile(repo, path) === undefined) throw new GitError(`find: ${from}: No such file or directory`);
+    const files = below(repo, path);
+    const folders = new Set([path, ...repo.dirs.filter((d) => !path || d.startsWith(path + "/")), ...files.flatMap((f) => f.split("/").slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join("/")).filter((d) => !path || d.startsWith(path + "/")))]);
+    const found = [...(type === "d" ? [] : files), ...(type === "f" || files.includes(path) ? [] : folders)];
+    for (const f of found.sort()) {
+      const shown = f === path ? from : `${from}/${path ? f.slice(path.length + 1) : f}`;
+      if (fits.test(shown.split("/").pop()!)) out.say(shown);
+    }
+  });
 }
 
 function test(r: Repo, args: string[]): boolean {
@@ -376,6 +441,40 @@ export const RUN: Record<string, Program> = {
     source(r, [], out, "tr").forEach((l) => out.say([...l].map((c) => (from.includes(c) ? (to[Math.min(from.indexOf(c), to.length - 1)] ?? "") : c)).join("")));
   },
   sed,
+  awk,
+  find,
+  tar(r, args, out) {
+    const [mode = "", ...rest] = args;
+    const at = rest.indexOf("-C");
+    const dir = at >= 0 ? rest.splice(at, 2)[1] : ".";
+    const file = /f/.test(mode) ? rest.shift() : undefined;
+    const tree = openArchive(file && file !== "-" ? read(r, file, "tar") : out.stdin?.splice(0).join("\n")) ?? fail("tar: this does not look like a tar archive made by git archive");
+    if (/t/.test(mode)) return Object.keys(tree).forEach((p) => out.say(p));
+    if (!/x/.test(mode)) throw new GitError("tar: this terminal knows tar -tf <file> and tar -xf <file> [-C <folder>]");
+    unpack(r, tree, dir);
+  },
+  unzip(r, args, out) {
+    const at = args.indexOf("-d");
+    const dir = at >= 0 ? args.splice(at, 2)[1] : ".";
+    const file = args.find((a) => !a.startsWith("-")) ?? "";
+    const tree = openArchive(read(r, file, "unzip")) ?? fail("unzip: this does not look like a zip file made by git archive");
+    if (args.includes("-l")) return Object.keys(tree).forEach((p) => out.say(p));
+    unpack(r, tree, dir);
+    Object.keys(tree).forEach((p) => out.say(`  inflating: ${dir === "." ? "" : `${dir}/`}${p}`));
+  },
+  seq(_r, args, out) {
+    const n = args.map(Number);
+    if (!n.length || n.length > 3 || n.some((x) => !Number.isInteger(x))) throw new GitError("usage: seq [<first> [<step>]] <last>");
+    const [first, step, last] = n.length === 1 ? [1, 1, n[0]] : n.length === 2 ? [n[0], 1, n[1]] : n;
+    if (!step || Math.abs((last - first) / step) > 1000) throw new GitError("seq: that is too many numbers for this terminal");
+    for (let x = first; step > 0 ? x <= last : x >= last; x += step) out.say(String(x));
+  },
+  nl: (r, args, out) => source(r, args, out, "nl").forEach((l, i) => out.say(`${String(i + 1).padStart(6)}\t${l}`)),
+  basename: (_r, [path = "", end = ""], out) => {
+    const name = path.replace(/\/+$/, "").split("/").pop()!;
+    out.say(end && name !== end && name.endsWith(end) ? name.slice(0, -end.length) : name);
+  },
+  dirname: (_r, [path = ""], out) => out.say(path.includes("/") ? path.replace(/\/[^/]*\/*$/, "") || "/" : "."),
   tee(r, args, out) {
     const lines = source(r, [], out, "tee");
     for (const f of args.filter((x) => x !== "-a")) save(r, f, (args[0] === "-a" ? (at(r, f, readFile) ?? "") : "") + normalize(lines.join("\n")));
@@ -395,4 +494,4 @@ export const RUN: Record<string, Program> = {
 RUN.more = RUN.less;
 RUN["["] = RUN["[["] = RUN.test;
 
-export const GIT = { ...COMMANDS, ...MORE };
+export const GIT = { ...COMMANDS, ...MORE, ...RARE };

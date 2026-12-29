@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { CHEATS, FIELDS, fieldsOf, fill, search } from "@/lib/cheats";
-import { GUIDES, searchGuides } from "@/lib/guides";
+import { GUIDES, rankGuides, searchGuides } from "@/lib/guides";
 import { lessons, problems } from "@/lib/course";
 import { World } from "@/lib/course/world";
 import { run } from "@/lib/git/shell";
@@ -10,12 +10,12 @@ const text = (cmd: string, values = {}) => fill(cmd, values).map((p) => p.text).
 
 it("every command is one the practice terminal understands", () => {
   const { repo } = new World().sh("git init").commit("one", { "app.js": "a", ".gitignore": "*.log", "test.sh": "true", "docs/read.md": "b" }).sh("git branch fix", "git config alias.lg log");
-  const steps = GUIDES.flatMap((g) => g.items).flatMap((g) => [...g.steps, ...(g.cases ?? [])]).filter((s) => s.cmd).map((s) => ({ cmd: s.cmd!, realOnly: s.realOnly }));
+  const steps = GUIDES.flatMap((g) => g.items).flatMap((g) => [...g.steps, ...(g.cases ?? [])]).filter((s) => s.cmd).map((s) => ({ cmd: s.cmd! }));
   const values = { folder: "docs", text: "start", name: "Ada", email: "ada@example.com", branch: "fix", commit: "HEAD", file: "app.js", message: "hi there", tag: "v1", url: "https://x.y/z.git" };
   for (const c of [...all, ...steps]) {
     expect(fieldsOf(c.cmd).every((id) => FIELDS.some((f) => f.id === id)), c.cmd).toBe(true);
     const out = run(repo, text(c.cmd, values)).lines.map((l) => l.text).join("\n");
-    if (!c.realOnly) expect(out, c.cmd).not.toMatch(/unknown option|not a git command|usage:|pathspec|requires a value/);
+    expect(out, c.cmd).not.toMatch(/unknown option|not a git command|usage:|pathspec|requires a value|this terminal knows/);
   }
   expect(new Set(all.map((c) => c.cmd)).size).toBe(all.length);
 });
@@ -26,6 +26,7 @@ it("guides are complete and link to pages that exist", () => {
   const pages = [...lessons.map((l) => `/lessons/${l.id}`), ...problems.map((p) => `/problems/${p.id}`)];
   for (const g of guides) if (g.practise) expect(pages, g.id).toContain(g.practise);
   expect(searchGuides("password").flatMap((g) => g.items).map((g) => g.id)).toContain("secret");
+  expect(rankGuides("wrong branch")[0].guide.id).toBe("wrong-branch");
 });
 
 it("fills in values safely", () => {

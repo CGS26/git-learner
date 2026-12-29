@@ -4,8 +4,6 @@ export interface GuideStep {
   text: string;
   /** May hold blanks such as {branch}. */
   cmd?: string;
-  /** Works in real git, but not in this site's terminal. */
-  realOnly?: boolean;
 }
 
 /** One situation and what to do about it. */
@@ -27,7 +25,6 @@ export interface Guide {
 }
 
 const s = (text: string, cmd?: string): GuideStep => ({ text, cmd });
-const real = (text: string, cmd: string): GuideStep => ({ text, cmd, realOnly: true });
 
 export const GUIDES: { title: string; items: Guide[] }[] = [
   {
@@ -66,8 +63,8 @@ export const GUIDES: { title: string; items: Guide[] }[] = [
         steps: [s("Download it, with its full history.", "git clone {url}"), s("Go into the new folder with `cd`, then look at the recent history.", "git log --oneline -10"), s("Start a branch for your work.", "git switch -c {branch}")],
         cases: [
           s("If some folders are empty, the project uses submodules. Fill them.", "git submodule update --init"),
-          real("If the repository is huge, download only recent history.", "git clone --depth 1 {url}"),
-          real("Or download all commits, and file contents only when they are needed.", "git clone --filter=blob:none {url}"),
+          s("If the repository is huge, download only the newest commit.", "git clone --depth 1 {url}"), s("If you need the older commits after all, fetch the rest.", "git fetch --unshallow"),
+          s("Or download all commits, and file contents only when they are needed.", "git clone --filter=blob:none {url}"),
         ],
         also: "clone download copy team", practise: "/lessons/remotes",
       },
@@ -221,7 +218,9 @@ export const GUIDES: { title: string; items: Guide[] }[] = [
         ],
         cases: [
           s("If it is a few commits back, open the list and mark the commit that added it with `edit`. Remove the file at the pause, amend, and continue.", "git rebase -i HEAD~{count}"),
-          real("If it is spread over the whole history, use the separate tool git-filter-repo.", "git filter-repo --invert-paths --path {file}"),
+          s("If it is spread over the whole history, use git-filter-repo, a separate tool you have to install. Run it in a fresh clone, because it rewrites every commit.", "git filter-repo --invert-paths --path {file}"),
+          s("If the password sits inside a file you want to keep, write it in a file such as `secrets.txt`, one per line. Every copy becomes `***REMOVED***`.", "git filter-repo --replace-text secrets.txt"),
+          s("The tool removes the remote on purpose. Add it again.", "git remote add {remote} {url}"), s("Then replace the history on the server.", "git push --force --all {remote}"),
         ],
         worked: "`git log --all -- <file>` prints nothing.",
         careful: "Deleting the file in a new commit is not enough, because the old commits still contain it. After rewriting, everyone has to clone again.",
@@ -229,8 +228,8 @@ export const GUIDES: { title: string; items: Guide[] }[] = [
       },
       {
         id: "wrong-author", title: "The commit has the wrong author", when: "Your work email or name is missing on a commit.",
-        steps: [s("Correct your settings first.", "git config user.email {email}"), real("Rebuild the last commit with them.", "git commit --amend --reset-author --no-edit")],
-        cases: [real("For several commits, do the same for each one.", "git rebase -i HEAD~{count} --exec 'git commit --amend --reset-author --no-edit'")], also: "email name identity change",
+        steps: [s("Correct your settings first.", "git config user.email {email}"), s("Rebuild the last commit with them.", "git commit --amend --reset-author --no-edit")],
+        cases: [s("For several commits, do the same for each one.", "git rebase -i HEAD~{count} --exec 'git commit --amend --reset-author --no-edit'")], also: "email name identity change",
       },
     ],
   },
@@ -370,7 +369,7 @@ export const GUIDES: { title: string; items: Guide[] }[] = [
         steps: [s("Get the news.", "git fetch"), s("Switch to it. Git creates a local copy.", "git switch {branch}"), s("See what it changes, compared with main.", "git diff {base}...{branch}"), s("Go back.", "git switch -")],
         cases: [
           s("If you have unfinished work, open their branch in a second folder instead.", "git worktree add ../{folder} {branch}"),
-          real("For a GitHub pull request, use its number.", "git fetch origin pull/123/head:pr-123"),
+          s("For a GitHub pull request, use its number. The playground has one with number 123.", "git fetch origin pull/123/head:pr-123"),
         ], also: "review checkout remote pull request",
       },
       {
@@ -393,7 +392,7 @@ export const GUIDES: { title: string; items: Guide[] }[] = [
         cases: [
           s("If the release is an older commit, name it.", "git tag -a {tag} -m {message} {commit}"), s("If you tagged the wrong commit and have not pushed, delete the tag.", "git tag -d {tag}"),
           s("If it is on the server already, delete it there too.", "git push {remote} --delete {tag}"), s("To see how far you are past the last release.", "git describe --tags"),
-          s("To list what is new since a release.", "git log --oneline {tag}..HEAD"), real("To make a zip without the history.", "git archive --format=zip -o release.zip {tag}"),
+          s("To list what is new since a release.", "git log --oneline {tag}..HEAD"), s("To make a zip without the history.", "git archive --format=zip -o release.zip {tag}"),
         ], careful: "Do not move a tag that others have. Publish a new version instead.", also: "version tag semver zip changelog", practise: "/lessons/tags",
       },
     ],
@@ -468,14 +467,14 @@ export const GUIDES: { title: string; items: Guide[] }[] = [
       {
         id: "sparse", title: "Work with only part of a big repository", when: "The repository holds many projects and you need one.",
         steps: [s("Keep one folder. Files at the top stay as well.", "git sparse-checkout set {folder}"), s("Add another later.", "git sparse-checkout add {folder}"), s("Get everything back.", "git sparse-checkout disable")],
-        cases: [real("To avoid downloading the rest at all, start like this.", "git clone --filter=blob:none --sparse {url}")], also: "monorepo large slow partial", practise: "/lessons/sparse",
+        cases: [s("To avoid downloading the rest at all, start like this.", "git clone --filter=blob:none --sparse {url}")], also: "monorepo large slow partial", practise: "/lessons/sparse",
       },
       {
         id: "patch", title: "Send changes without a server", when: "The other person cannot reach your repository.",
         steps: [s("Write every commit that main lacks to a file.", "git format-patch {base}"), s("Send the `.patch` files. The other person turns them into commits, with your name on them.", "git am *.patch")],
         cases: [
           s("For changes that are not committed.", "git diff > changes.patch"), s("Check first whether a patch fits.", "git apply --check changes.patch"), s("Apply it to the files, without a commit.", "git apply changes.patch"),
-          s("Take it out again.", "git apply -R changes.patch"), real("To send a whole repository as one file.", "git bundle create project.bundle --all"),
+          s("Take it out again.", "git apply -R changes.patch"), s("To send a whole repository as one file.", "git bundle create project.bundle --all"),
         ], also: "email diff offline bundle", practise: "/lessons/patches",
       },
     ],
@@ -543,7 +542,7 @@ export const GUIDES: { title: string; items: Guide[] }[] = [
       {
         id: "note", title: "Add a remark to a commit without changing it", when: "The commit is pushed, and you want to add a review note or a ticket number.",
         steps: [s("Write the note.", "git notes add -m {message} {commit}"), s("It shows up in the log.", "git log -1 {commit}")],
-        cases: [real("Notes are not pushed by default. Send them like this.", "git push {remote} refs/notes/*")], also: "annotate comment metadata",
+        cases: [s("Notes are not pushed by default. Send them like this.", "git push {remote} 'refs/notes/*'")], also: "annotate comment metadata",
       },
       {
         id: "internals", title: "See how git stores things", when: "You are curious, or something is broken and you need the facts.",
@@ -562,3 +561,9 @@ export const searchGuides = (query: string) =>
     title,
     items: items.filter((g) => matches(query, [title, g.title, g.when, g.also ?? "", ...[...g.steps, ...(g.cases ?? [])].map((x) => `${x.text} ${x.cmd ?? ""}`)].join(" "))),
   })).filter((g) => g.items.length);
+
+/** The same results in one list, the closest match first. */
+export function rankGuides(query: string): { group: string; guide: Guide }[] {
+  const score = (g: Guide) => (matches(query, g.title) ? 0 : matches(query, `${g.title} ${g.when} ${g.also ?? ""}`) ? 1 : 2);
+  return searchGuides(query).flatMap(({ title, items }) => items.map((guide) => ({ group: title, guide }))).sort((a, b) => score(a.guide) - score(b.guide));
+}

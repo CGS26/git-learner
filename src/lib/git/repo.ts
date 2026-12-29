@@ -94,6 +94,8 @@ export function emptyRepo(dir = "project"): Repo {
     lastMessage: "",
     vars: {},
     pending: [],
+    funcs: {},
+    jobs: [],
     ...emptyCheckout(),
     initialized: false,
     commits: {},
@@ -105,6 +107,9 @@ export function emptyRepo(dir = "project"): Repo {
     upstream: {},
     hosted: {},
     stash: [],
+    autostash: null,
+    fetchHead: null,
+    shallow: {},
     config: {},
     clock: 0,
   };
@@ -129,12 +134,61 @@ function hash(text: string): string {
   return out;
 }
 
-export function createCommit(r: Repo, parents: string[], message: string, tree: Tree, author?: string): string {
-  const time = ++r.clock;
-  const who = author ?? r.config["user.name"] ?? "You";
-  const id = hash(JSON.stringify([parents, message, Object.entries(tree).sort(), time, who]));
-  r.commits[id] = { id, parents, message, tree: { ...tree }, time, author: who };
+/** Settings are found whatever the case they were typed in. */
+export const conf = (r: Repo, key: string): string | undefined => r.config[key] ?? Object.entries(r.config).find(([k]) => k.toLowerCase() === key.toLowerCase())?.[1];
+
+export type Person = { author: string; email?: string };
+export const me = (r: Repo): Person => ({ author: conf(r, "user.name") ?? "You", ...(conf(r, "user.email") && { email: conf(r, "user.email") }) });
+
+/**
+ * Put a commit in the store. The same content always gets the same hash.
+ * New commits leave the email out of it, because saved sessions were typed with those hashes.
+ */
+export function storeCommit(r: Repo, c: Omit<Commit, "id">, withEmail = true): string {
+  const id = hash(JSON.stringify([c.parents, c.message, Object.entries(c.tree).sort(), c.time, c.author, ...(withEmail && c.email ? [c.email] : [])]));
+  r.commits[id] = { id, parents: c.parents, message: c.message, tree: { ...c.tree }, time: c.time, author: c.author, ...(c.email && { email: c.email }) };
   return id;
+}
+
+export function createCommit(r: Repo, parents: string[], message: string, tree: Tree, by?: string | Person): string {
+  const { author, email } = typeof by === "string" ? { author: by, email: undefined } : (by ?? me(r));
+  return storeCommit(r, { parents, message, tree, time: ++r.clock, author, email }, false);
+}
+
+/** Give a shallow clone its missing parents back, then cut again `depth` commits below the tips. */
+export function cutHistory(r: Repo, tips: (string | undefined)[], depth: number) {
+  for (const [id, parents] of Object.entries(r.shallow)) if (r.commits[id]) r.commits[id].parents = parents;
+  r.shallow = {};
+  const level = new Map<string, number>();
+  let row = tips.filter((t): t is string => !!t);
+  for (let n = 1; row.length && n <= depth && n < 1e4; n++) {
+    const next: string[] = [];
+    for (const id of row) {
+      if (level.has(id)) continue;
+      level.set(id, n);
+      next.push(...r.commits[id].parents);
+    }
+    row = next;
+  }
+  if (depth === Infinity) return;
+  for (const [id, n] of level) {
+    const { parents } = r.commits[id];
+    if (n < depth || !parents.length || parents.every((p) => level.has(p))) continue;
+    r.shallow[id] = parents;
+    r.commits[id] = { ...r.commits[id], parents: [] };
+  }
+}
+
+/** Fetch one more layer below a shallow clone. */
+export function deepen(r: Repo) {
+  const old = r.shallow;
+  r.shallow = {};
+  for (const [id, parents] of Object.entries(old)) r.commits[id] = { ...r.commits[id], parents };
+  for (const p of new Set(Object.values(old).flat())) {
+    if (old[p] || !r.commits[p].parents.length) continue;
+    r.shallow[p] = r.commits[p].parents;
+    r.commits[p] = { ...r.commits[p], parents: [] };
+  }
 }
 
 export const headId = (r: Repo): string | undefined =>
@@ -185,7 +239,9 @@ export function mergeBase(r: Repo, a: string, b: string): string | undefined {
 }
 
 export function resolve(r: Repo, rev: string): string | undefined {
-  const m = /^(.*?)((?:[~^]\d*)*)$/.exec(rev)!;
+  const search = /^:\/(.+)$/.exec(rev);
+  if (search) return newestFirst(r, ancestors(r, ...visibleTips(r))).find((c) => c.message.includes(search[1]))?.id;
+  const m = /^(.*?)((?:[~^]\d*)*)$/.exec(rev.replace(/\^\{(commit|)\}/g, ""))!;
   let id = resolveName(r, m[1]);
   for (const [, op, n] of m[2].matchAll(/([~^])(\d*)/g)) {
     if (!id) return undefined;
@@ -200,7 +256,13 @@ function resolveName(r: Repo, name: string): string | undefined {
   if (name === "HEAD" || name === "@") return headId(r);
   if (name === "ORIG_HEAD") return r.origHead ?? undefined;
   if (name === "MERGE_HEAD") return r.op?.type === "merge" ? r.op.theirs : undefined;
-  if (name === "@{u}" || name === "@{upstream}") return r.remoteRefs[r.upstream[currentBranch(r) ?? ""]];
+  if (name === "FETCH_HEAD") return r.fetchHead ?? undefined;
+  const up = /^(.*)@\{(?:u|upstream|push)\}$/.exec(name);
+  if (up) return r.remoteRefs[r.upstream[up[1] && up[1] !== "HEAD" ? up[1] : (currentBranch(r) ?? "")]];
+  if (name === "@{-1}") return r.previous ? resolveName(r, r.previous) : undefined;
+  const stashed = /^(?:refs\/)?stash(?:@\{(\d+)\})?$/.exec(name);
+  if (stashed && !r.branches[name]) return r.stash[Number(stashed[1] ?? 0)]?.id;
+  if (name === "REBASE_HEAD" || name === "CHERRY_PICK_HEAD" || name === "REVERT_HEAD") return (r.op && r.op.type !== "merge" && r.op.current) || undefined;
   const log = /^(?:HEAD)?@\{(\d+)\}$/.exec(name);
   if (log) return r.reflog[Number(log[1])]?.id;
   const direct = r.branches[name] ?? r.tags[name] ?? r.remoteRefs[name];
@@ -229,22 +291,28 @@ function globToRegex(glob: string): string {
     .replace(/\*\*\/?|\*|\?/g, (g) => (g.startsWith("**") ? ".*" : g === "*" ? "[^/]*" : "[^/]"));
 }
 
-export function isIgnored(r: Repo, path: string): boolean {
-  let ignored = false;
-  for (const raw of (r.work[".gitignore"] ?? "").split("\n")) {
-    let rule = raw.trim();
-    if (!rule || rule.startsWith("#")) continue;
-    const negate = rule.startsWith("!");
-    if (negate) rule = rule.slice(1);
-    const dirOnly = rule.endsWith("/");
-    if (dirOnly) rule = rule.slice(0, -1);
-    const anchored = rule.includes("/");
-    const body = globToRegex(rule.replace(/^\//, ""));
-    const re = new RegExp(`^${anchored ? "" : "(?:.*/)?"}${body}${dirOnly ? "/.*" : "(?:/.*)?"}$`);
-    if (re.test(path)) ignored = !negate;
-  }
-  return ignored;
+/** The .gitignore rule that decides about a path, as git check-ignore -v prints it. */
+export function ignoredBy(r: Repo, path: string): string | null {
+  let found: string | null = null;
+  // A deeper .gitignore wins over one further up.
+  const folders = ["", ...path.split("/").slice(0, -1).map((_, i, all) => all.slice(0, i + 1).join("/") + "/")];
+  for (const dir of folders)
+    (r.work[`${dir}.gitignore`] ?? "").split("\n").forEach((raw, n) => {
+      let rule = raw.trim();
+      if (!rule || rule.startsWith("#")) return;
+      const negate = rule.startsWith("!");
+      if (negate) rule = rule.slice(1);
+      const dirOnly = rule.endsWith("/");
+      if (dirOnly) rule = rule.slice(0, -1);
+      const anchored = rule.includes("/");
+      const body = globToRegex(rule.replace(/^\//, ""));
+      const re = new RegExp(`^${anchored ? "" : "(?:.*/)?"}${body}${dirOnly ? "/.*" : "(?:/.*)?"}$`);
+      if (re.test(path.slice(dir.length))) found = negate ? null : `${dir}.gitignore:${n + 1}:${raw.trim()}`;
+    });
+  return found;
 }
+
+export const isIgnored = (r: Repo, path: string) => ignoredBy(r, path) !== null;
 
 export function matchPath(spec: string, path: string): boolean {
   const clean = spec.replace(/^\.\//, "").replace(/\/$/, "");
@@ -403,7 +471,7 @@ export function applyChange(r: Repo, base: Tree, theirs: Tree, labels: MergeLabe
     throw new GitError(
       "error: Your index contains uncommitted changes.\nPlease commit or stash them before you continue.",
     );
-  const res = mergeTrees(base, ours, theirs, labels);
+  const res = mergeTrees(base, ours, theirs, { ...labels, style: conf(r, "merge.conflictstyle") });
   switchTree(r, ours, { ...res.tree, ...res.marked }, "merge");
   r.conflicts = res.conflicts;
   for (const p of Object.keys(res.conflicts)) delete r.index[p];
@@ -414,6 +482,7 @@ export function applyChange(r: Repo, base: Tree, theirs: Tree, labels: MergeLabe
 export function refsAt(r: Repo): Record<string, string[]> {
   const out: Record<string, string[]> = {};
   const add = (id: string | undefined, label: string) => id && (out[id] ??= []).push(label);
+  for (const id of Object.keys(r.shallow)) add(id, "grafted");
   if (r.head.kind === "detached") add(r.head.id, "HEAD");
   else add(headId(r), `HEAD -> ${r.head.name}`);
   for (const [name, id] of Object.entries(r.tags)) add(id, `tag: ${name}`);

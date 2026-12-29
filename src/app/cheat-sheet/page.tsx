@@ -11,11 +11,7 @@ export default function Page() {
   return (
     <>
       <SiteHeader />
-      <main className="mx-auto max-w-[90rem] px-4 py-16 sm:px-8">
-        <h1 className="font-heading text-title font-extrabold">Cheat sheet</h1>
-        <p className="mt-4 mb-12 max-w-[56ch] text-base leading-6">
-          Find your situation and follow the steps. Type your branch, commit hash or file name, and every command fills itself in, ready to copy.
-        </p>
+      <main>
         <CheatSheet />
       </main>
     </>

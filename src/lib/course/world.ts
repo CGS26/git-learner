@@ -1,4 +1,4 @@
-import { commitOnServer, emptyRepo, normalize, resolve, subject, ancestors, newestFirst, getStatus } from "@/lib/git/repo";
+import { commitOnServer, headId, storeCommit, treeOf, emptyRepo, normalize, resolve, subject, ancestors, newestFirst, getStatus } from "@/lib/git/repo";
 import { run } from "@/lib/git/shell";
 import type { Checkout, Repo } from "@/lib/git/types";
 import type { Move, SessionEvent } from "./types";
@@ -34,6 +34,15 @@ export class World {
   teammate(url: string, author: string, message: string, files: Record<string, string>, branch = "main") {
     this.repo = structuredClone(this.repo);
     commitOnServer(this.repo, url, branch, author, message, files);
+    return this;
+  }
+
+  /** A pull request on top of the current commit, which only the server knows about. */
+  pullRequest(url: string, number: number, author: string, message: string, files: Record<string, string>) {
+    this.repo = structuredClone(this.repo);
+    const base = headId(this.repo)!;
+    const tree = { ...treeOf(this.repo, base), ...Object.fromEntries(Object.entries(files).map(([p, t]) => [p, normalize(t)])) };
+    this.repo.hosted[url].refs = { ...this.repo.hosted[url].refs, [`pull/${number}/head`]: storeCommit(this.repo, { parents: [base], message, tree, time: this.repo.clock, author }) };
     return this;
   }
 }

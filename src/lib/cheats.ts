@@ -25,8 +25,6 @@ export interface Cheat {
   careful?: string;
   /** Extra words people search for. */
   also?: string;
-  /** Works in real git but not in this site's terminal. */
-  realOnly?: boolean;
 }
 
 export const CHEATS: { title: string; items: Cheat[] }[] = [
@@ -169,7 +167,12 @@ export const CHEATS: { title: string; items: Cheat[] }[] = [
       { cmd: "git clone --recurse-submodules {url}", text: "Clone together with submodules" },
       { cmd: "git sparse-checkout set {folder}", text: "Keep only one folder on disk", also: "monorepo" },
       { cmd: "git sparse-checkout disable", text: "Bring all folders back" },
-      { cmd: "git clone --depth 1 {url}", text: "Clone without the older history", also: "shallow fast", realOnly: true },
+      { cmd: "git clone --depth 1 {url}", text: "Clone without the older history", also: "shallow fast"},
+      { cmd: "git fetch --unshallow", text: "Get the older history of a shallow clone" },
+      { cmd: "git clone --filter=blob:none {url}", text: "Clone all commits, and fetch file contents when needed", also: "partial fast blobless huge" },
+      { cmd: "git archive --format=zip -o release.zip {tag}", text: "Make a zip of a release, without the history", also: "export download tar" },
+      { cmd: "git bundle create project.bundle --all", text: "Put the whole repository in one file", also: "offline backup usb" },
+      { cmd: "git filter-repo --invert-paths --path {file}", text: "Remove a file from the whole history", also: "secret password large size bfg", careful: "It rewrites every commit. Run it in a fresh clone. It is a separate tool that you install." },
     ],
   },
   {

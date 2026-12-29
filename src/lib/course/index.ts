@@ -14,5 +14,6 @@ export const playground: Playground = {
   id: "playground",
   title: "Playground",
   summary: "An open terminal with nothing to solve.",
-  seed: (w) => w.server(PLAYGROUND_URL).write({ "readme.md": "# Playground" }).sh("git init").commit("First commit", {}),
+  seed: (w) => w.server(PLAYGROUND_URL).write({ "readme.md": "# Playground" }).sh("git init").commit("First commit", {})
+    .pullRequest(PLAYGROUND_URL, 123, "Sam", "Add a license", { "license.txt": "MIT" }),
 };
