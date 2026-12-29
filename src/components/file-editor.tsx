@@ -1,0 +1,93 @@
+"use client";
+
+import { useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { normalize } from "@/lib/git/repo";
+
+export interface EditorTarget {
+  /** Null means a new file that still needs a name. */
+  path: string | null;
+  text: string;
+  /** Changes on every opening, so the draft starts fresh. */
+  key: number;
+}
+
+function EditorForm({ target, taken, onSave }: { target: EditorTarget; taken: string[]; onSave: (path: string, text: string) => void }) {
+  const [name, setName] = useState("");
+  const [text, setText] = useState(target.text);
+  const path = target.path ?? name.trim().replace(/^(\.?\/)+/, "");
+  const clash = target.path === null && taken.includes(path);
+  const valid = /^[^\s/][^\s]*[^\s/]$|^[^\s/]$/.test(path) && !path.startsWith(".git/") && path !== ".git" && !clash;
+  const submit = () => valid && onSave(path, normalize(text.replace(/\r\n/g, "\n")));
+  return (
+    <form
+      className="flex min-h-0 flex-1 flex-col gap-4 px-4"
+      onSubmit={(e) => {
+        e.preventDefault();
+        submit();
+      }}
+      onKeyDown={(e) => {
+        if ((e.metaKey || e.ctrlKey) && (e.key === "s" || e.key === "Enter")) {
+          e.preventDefault();
+          submit();
+        }
+      }}
+    >
+      {target.path === null && (
+        <label className="flex flex-col gap-2 font-extrabold">
+          File name
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="notes.txt"
+            autoFocus
+            spellCheck={false}
+            autoCapitalize="off"
+            aria-describedby="name-note"
+            className="h-10 rounded-md border border-pine bg-background px-3 font-mono text-base font-normal"
+          />
+          <span id="name-note" className="min-h-5 text-sm font-normal" role="status">
+            {clash ? "That file exists already. Open it from the files panel." : ""}
+          </span>
+        </label>
+      )}
+      <textarea
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        aria-label={`Contents of ${target.path ?? "the new file"}`}
+        autoFocus={target.path !== null}
+        spellCheck={false}
+        autoCapitalize="off"
+        className="min-h-40 flex-1 resize-none rounded-md bg-ink p-4 font-mono text-base leading-6 text-background caret-signal sm:text-sm sm:leading-6"
+      />
+      <SheetFooter className="px-0">
+        <Button type="submit" disabled={!valid}>
+          Save file
+        </Button>
+      </SheetFooter>
+    </form>
+  );
+}
+
+export function FileEditor({
+  target, open, taken, onClose, onSave,
+}: {
+  target: EditorTarget;
+  open: boolean;
+  taken: string[];
+  onClose: () => void;
+  onSave: (path: string, text: string) => void;
+}) {
+  return (
+    <Sheet open={open} onOpenChange={(next) => !next && onClose()}>
+      <SheetContent className="w-full data-[side=right]:w-full data-[side=right]:sm:max-w-xl">
+        <SheetHeader>
+          <SheetTitle className="font-mono text-base font-extrabold break-all">{target.path ?? "New file"}</SheetTitle>
+          <SheetDescription>Saving writes the file to disk. It does not stage or commit it.</SheetDescription>
+        </SheetHeader>
+        <EditorForm key={target.key} target={target} taken={taken} onSave={onSave} />
+      </SheetContent>
+    </Sheet>
+  );
+}

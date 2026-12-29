@@ -1,0 +1,355 @@
+import { changedPaths, mergeText } from "./diff";
+import { GitError, type Commit, type Conflict, type Repo, type Tree } from "./types";
+
+export function emptyRepo(dir = "project"): Repo {
+  return {
+    dir,
+    initialized: false,
+    commits: {},
+    branches: {},
+    tags: {},
+    tagNotes: {},
+    head: { kind: "branch", name: "main" },
+    index: {},
+    work: {},
+    conflicts: {},
+    op: null,
+    origHead: null,
+    previous: null,
+    remotes: {},
+    remoteRefs: {},
+    upstream: {},
+    hosted: {},
+    stash: [],
+    reflog: [],
+    config: {},
+    bisect: null,
+    clock: 0,
+  };
+}
+
+export const short = (id: string) => id.slice(0, 7);
+export const subject = (c: Commit) => c.message.split("\n")[0];
+export const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/** Every file in the simulator ends with a newline, which keeps diffs simple. */
+export const normalize = (text: string) => (text === "" || text.endsWith("\n") ? text : text + "\n");
+
+function hash(text: string): string {
+  let out = "";
+  for (let seed = 1; seed <= 5; seed++) {
+    let h = (0x811c9dc5 ^ (seed * 0x9e3779b1)) >>> 0;
+    for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0;
+    h = Math.imul(h ^ (h >>> 15), 0x85ebca6b) >>> 0;
+    h = (h ^ (h >>> 13)) >>> 0;
+    out += h.toString(16).padStart(8, "0");
+  }
+  return out;
+}
+
+export function createCommit(r: Repo, parents: string[], message: string, tree: Tree, author?: string): string {
+  const time = ++r.clock;
+  const who = author ?? r.config["user.name"] ?? "You";
+  const id = hash(JSON.stringify([parents, message, Object.entries(tree).sort(), time, who]));
+  r.commits[id] = { id, parents, message, tree: { ...tree }, time, author: who };
+  return id;
+}
+
+export const headId = (r: Repo): string | undefined =>
+  r.head.kind === "detached" ? r.head.id : r.branches[r.head.name];
+
+export const treeOf = (r: Repo, id: string | undefined): Tree => (id ? r.commits[id].tree : {});
+export const headTree = (r: Repo) => treeOf(r, headId(r));
+export const currentBranch = (r: Repo) => (r.head.kind === "branch" ? r.head.name : null);
+
+export function logRef(r: Repo, id: string, message: string) {
+  r.reflog.unshift({ id, message });
+}
+
+export function moveHead(r: Repo, id: string, message: string) {
+  if (r.head.kind === "branch") r.branches[r.head.name] = id;
+  else r.head = { kind: "detached", id };
+  logRef(r, id, message);
+}
+
+export function ancestors(r: Repo, ...starts: (string | undefined)[]): Set<string> {
+  const seen = new Set<string>();
+  const queue = starts.filter((s): s is string => !!s);
+  while (queue.length) {
+    const id = queue.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    queue.push(...r.commits[id].parents);
+  }
+  return seen;
+}
+
+export const isAncestor = (r: Repo, a: string, b: string) => ancestors(r, b).has(a);
+
+export function newestFirst(r: Repo, ids: Iterable<string>): Commit[] {
+  return [...ids].map((id) => r.commits[id]).sort((a, b) => b.time - a.time);
+}
+
+/** Commits reachable from `to` but not from `from`, newest first. */
+export function between(r: Repo, from: string | undefined, to: string | undefined): Commit[] {
+  const skip = ancestors(r, from);
+  return newestFirst(r, [...ancestors(r, to)].filter((id) => !skip.has(id)));
+}
+
+export function mergeBase(r: Repo, a: string, b: string): string | undefined {
+  const left = ancestors(r, a);
+  // A child is always newer than its parents, so the newest common commit is a best one.
+  return newestFirst(r, [...ancestors(r, b)].filter((id) => left.has(id)))[0]?.id;
+}
+
+export function resolve(r: Repo, rev: string): string | undefined {
+  const m = /^(.*?)((?:[~^]\d*)*)$/.exec(rev)!;
+  let id = resolveName(r, m[1]);
+  for (const [, op, n] of m[2].matchAll(/([~^])(\d*)/g)) {
+    if (!id) return undefined;
+    const count = n === "" ? 1 : Number(n);
+    if (op === "^") id = count === 0 ? id : r.commits[id].parents[count - 1];
+    else for (let i = 0; i < count && id; i++) id = r.commits[id].parents[0];
+  }
+  return id;
+}
+
+function resolveName(r: Repo, name: string): string | undefined {
+  if (name === "HEAD" || name === "@") return headId(r);
+  if (name === "ORIG_HEAD") return r.origHead ?? undefined;
+  if (name === "MERGE_HEAD") return r.op?.type === "merge" ? r.op.theirs : undefined;
+  if (name === "@{u}" || name === "@{upstream}") return r.remoteRefs[r.upstream[currentBranch(r) ?? ""]];
+  const log = /^(?:HEAD)?@\{(\d+)\}$/.exec(name);
+  if (log) return r.reflog[Number(log[1])]?.id;
+  const direct = r.branches[name] ?? r.tags[name] ?? r.remoteRefs[name];
+  if (direct) return direct;
+  if (/^[0-9a-f]{4,40}$/.test(name)) {
+    const hits = Object.keys(r.commits).filter((id) => id.startsWith(name));
+    if (hits.length === 1) return hits[0];
+  }
+  return undefined;
+}
+
+export function mustResolve(r: Repo, rev: string): string {
+  const id = resolve(r, rev);
+  if (!id)
+    throw new GitError(
+      `fatal: ambiguous argument '${rev}': unknown revision or path not in the working tree.`,
+    );
+  return id;
+}
+
+function globToRegex(glob: string): string {
+  return glob
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*\*\/?|\*|\?/g, (g) => (g.startsWith("**") ? ".*" : g === "*" ? "[^/]*" : "[^/]"));
+}
+
+export function isIgnored(r: Repo, path: string): boolean {
+  let ignored = false;
+  for (const raw of (r.work[".gitignore"] ?? "").split("\n")) {
+    let rule = raw.trim();
+    if (!rule || rule.startsWith("#")) continue;
+    const negate = rule.startsWith("!");
+    if (negate) rule = rule.slice(1);
+    const dirOnly = rule.endsWith("/");
+    if (dirOnly) rule = rule.slice(0, -1);
+    const anchored = rule.includes("/");
+    const body = globToRegex(rule.replace(/^\//, ""));
+    const re = new RegExp(`^${anchored ? "" : "(?:.*/)?"}${body}${dirOnly ? "/.*" : "(?:/.*)?"}$`);
+    if (re.test(path)) ignored = !negate;
+  }
+  return ignored;
+}
+
+export function matchPath(spec: string, path: string): boolean {
+  const clean = spec.replace(/^\.\//, "").replace(/\/$/, "");
+  if (clean === "." || clean === "") return true;
+  if (path === clean || path.startsWith(clean + "/")) return true;
+  return /[*?]/.test(clean) && new RegExp(`^${globToRegex(clean).replace(/\[\^\/\]\*/g, ".*")}$`).test(path);
+}
+
+export function selectPaths(specs: string[], candidates: Iterable<string>): string[] {
+  const all = [...new Set(candidates)];
+  const picked = new Set<string>();
+  for (const spec of specs) {
+    const hits = all.filter((p) => matchPath(spec, p));
+    if (!hits.length && spec !== ".") throw new GitError(`error: pathspec '${spec}' did not match any file(s) known to git`);
+    hits.forEach((p) => picked.add(p));
+  }
+  return [...picked].sort();
+}
+
+export interface Change {
+  path: string;
+  kind: "new file" | "modified" | "deleted";
+}
+
+function changes(from: Tree, to: Tree, skip: Record<string, unknown>): Change[] {
+  return changedPaths(from, to)
+    .filter((p) => !(p in skip))
+    .map((path) => ({
+      path,
+      kind: from[path] === undefined ? "new file" : to[path] === undefined ? "deleted" : "modified",
+    }));
+}
+
+export interface Status {
+  staged: Change[];
+  unstaged: Change[];
+  untracked: string[];
+  conflicts: string[];
+  clean: boolean;
+}
+
+export function getStatus(r: Repo): Status {
+  const tracked: Tree = {};
+  for (const p of Object.keys(r.index)) if (r.work[p] !== undefined) tracked[p] = r.work[p];
+  const staged = changes(headTree(r), r.index, r.conflicts);
+  const unstaged = changes(r.index, tracked, r.conflicts);
+  const untracked = Object.keys(r.work)
+    .filter((p) => !(p in r.index) && !(p in r.conflicts) && !isIgnored(r, p))
+    .sort();
+  const conflicts = Object.keys(r.conflicts).sort();
+  return {
+    staged,
+    unstaged,
+    untracked,
+    conflicts,
+    clean: !staged.length && !unstaged.length && !conflicts.length,
+  };
+}
+
+const setOrDelete = (tree: Tree, path: string, value: string | undefined) => {
+  if (value === undefined) delete tree[path];
+  else tree[path] = value;
+};
+
+/** Move index and working files from one tree to another, keeping unrelated local edits. */
+export function switchTree(r: Repo, from: Tree, to: Tree, verb: "checkout" | "merge") {
+  const dirty: string[] = [];
+  const untracked: string[] = [];
+  const paths = changedPaths(from, to);
+  for (const p of paths) {
+    const tracked = p in r.index || p in from;
+    if (r.index[p] === to[p] && r.work[p] === to[p]) continue;
+    if (!tracked) {
+      if (r.work[p] !== undefined && r.work[p] !== to[p]) untracked.push(p);
+    } else if (r.index[p] !== from[p] || r.work[p] !== r.index[p]) dirty.push(p);
+  }
+  const action = verb === "checkout" ? "switch branches" : "merge";
+  if (dirty.length)
+    throw new GitError(
+      `error: Your local changes to the following files would be overwritten by ${verb}:\n` +
+        dirty.map((p) => `        ${p}\n`).join("") +
+        `Please commit your changes or stash them before you ${action}.\nAborting`,
+    );
+  if (untracked.length)
+    throw new GitError(
+      `error: The following untracked working tree files would be overwritten by ${verb}:\n` +
+        untracked.map((p) => `        ${p}\n`).join("") +
+        `Please move or remove them before you ${action}.\nAborting`,
+    );
+  for (const p of paths) {
+    setOrDelete(r.index, p, to[p]);
+    setOrDelete(r.work, p, to[p]);
+  }
+}
+
+/** Throw away index and tracked edits, and match the given tree. */
+export function hardReset(r: Repo, to: Tree) {
+  for (const p of new Set([...Object.keys(r.index), ...Object.keys(headTree(r)), ...Object.keys(r.conflicts)]))
+    delete r.work[p];
+  Object.assign(r.work, to);
+  r.index = { ...to };
+  r.conflicts = {};
+}
+
+export interface MergeResult {
+  tree: Tree;
+  conflicts: Record<string, Conflict>;
+  /** What to write in the working directory for conflicted paths. */
+  marked: Tree;
+  notes: string[];
+}
+
+export function mergeTrees(
+  base: Tree,
+  ours: Tree,
+  theirs: Tree,
+  labels: { ours: string; theirs: string },
+): MergeResult {
+  const res: MergeResult = { tree: { ...ours }, conflicts: {}, marked: {}, notes: [] };
+  for (const p of changedPaths(base, theirs)) {
+    const [b, o, t] = [base[p], ours[p], theirs[p]];
+    if (o === t) continue;
+    if (o === b) {
+      setOrDelete(res.tree, p, t);
+      continue;
+    }
+    if (o === undefined || t === undefined) {
+      const [gone, kept] = o === undefined ? [labels.ours, labels.theirs] : [labels.theirs, labels.ours];
+      res.notes.push(
+        `CONFLICT (modify/delete): ${p} deleted in ${gone} and modified in ${kept}.  Version ${kept} of ${p} left in tree.`,
+      );
+      res.conflicts[p] = { base: b, ours: o, theirs: t };
+      res.marked[p] = (o ?? t)!;
+      delete res.tree[p];
+      continue;
+    }
+    const merged = mergeText(b, o, t, labels);
+    res.notes.push(`Auto-merging ${p}`);
+    if (merged.conflict) {
+      res.notes.push(`CONFLICT (${b === undefined ? "add/add" : "content"}): Merge conflict in ${p}`);
+      res.conflicts[p] = { base: b, ours: o, theirs: t };
+      res.marked[p] = merged.text;
+      delete res.tree[p];
+    } else res.tree[p] = merged.text;
+  }
+  return res;
+}
+
+/** Merge a change (base -> theirs) onto HEAD, updating index and working files. */
+export function applyChange(r: Repo, base: Tree, theirs: Tree, labels: { ours: string; theirs: string }): MergeResult {
+  const ours = headTree(r);
+  if (changedPaths(ours, r.index).length)
+    throw new GitError(
+      "error: Your index contains uncommitted changes.\nPlease commit or stash them before you continue.",
+    );
+  const res = mergeTrees(base, ours, theirs, labels);
+  switchTree(r, ours, { ...res.tree, ...res.marked }, "merge");
+  r.conflicts = res.conflicts;
+  for (const p of Object.keys(res.conflicts)) delete r.index[p];
+  return res;
+}
+
+/** All refs that point at each commit, in git's decoration order. */
+export function refsAt(r: Repo): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  const add = (id: string | undefined, label: string) => id && (out[id] ??= []).push(label);
+  if (r.head.kind === "detached") add(r.head.id, "HEAD");
+  else add(headId(r), `HEAD -> ${r.head.name}`);
+  for (const [name, id] of Object.entries(r.tags)) add(id, `tag: ${name}`);
+  for (const [name, id] of Object.entries(r.remoteRefs)) add(id, name);
+  for (const [name, id] of Object.entries(r.branches)) if (name !== currentBranch(r)) add(id, name);
+  return out;
+}
+
+export const visibleTips = (r: Repo) => [
+  headId(r),
+  ...Object.values(r.branches),
+  ...Object.values(r.tags),
+  ...Object.values(r.remoteRefs),
+];
+
+/** Commit on a pretend server as somebody else. Used to set up exercises. */
+export function commitOnServer(r: Repo, url: string, branch: string, author: string, message: string, files: Record<string, string | null>) {
+  const host = (r.hosted[url] ??= { branches: {}, tags: {} });
+  const tip = host.branches[branch] ?? host.branches.main;
+  const tree = { ...treeOf(r, tip) };
+  for (const [path, text] of Object.entries(files)) {
+    if (text === null) delete tree[path];
+    else tree[path] = normalize(text);
+  }
+  host.branches[branch] = createCommit(r, tip ? [tip] : [], message, tree, author);
+}
