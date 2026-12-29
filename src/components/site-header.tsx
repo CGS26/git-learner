@@ -21,15 +21,15 @@ export function SiteHeader() {
         </svg>
         <span className="max-sm:sr-only">Git Learner</span>
       </Link>
-      <nav className="flex gap-4 text-sm sm:gap-6 [&>a]:py-2 [&>a]:underline-offset-8 [&>a:hover]:underline">
+      <nav className="flex min-w-0 gap-3 overflow-x-auto text-sm whitespace-nowrap sm:gap-6 [&>a]:py-2 [&>a]:underline-offset-8 [&>a:hover]:underline">
         <Link href="/#lessons">Lessons</Link>
         <Link href="/#problems">Problems</Link>
         <Link href="/playground">Playground</Link>
+        <Link href="/cheat-sheet">Cheat sheet</Link>
       </nav>
-      <div className="ml-auto flex items-center gap-4 text-sm">
+      <div className="ml-auto flex items-center gap-4 text-sm max-sm:hidden">
         <span className="whitespace-nowrap tabular-nums">
-          {count} of {all.length}
-          <span className="max-sm:sr-only"> done</span>
+          {count} of {all.length} done
         </span>
         <Progress
           value={(count / all.length) * 100}

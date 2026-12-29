@@ -13,9 +13,11 @@ export interface Progress {
   sessions: Record<string, SessionEvent[]>;
   /** How many hints are open in each problem. */
   hints: Record<string, number>;
+  /** What was typed into the cheat sheet fields. */
+  values: Record<string, string>;
 }
 
-const EMPTY: Progress = { done: {}, sessions: {}, hints: {} };
+const EMPTY: Progress = { done: {}, sessions: {}, hints: {}, values: {} };
 const NO_EVENTS: SessionEvent[] = [];
 let current: Progress | null = null;
 const listeners = new Set<() => void>();
@@ -38,6 +40,7 @@ function load(): Progress {
       done: pick(raw.done, isNumber),
       sessions: pick(raw.sessions, (v): v is SessionEvent[] => Array.isArray(v) && v.every(isEvent)),
       hints: pick(raw.hints, isNumber),
+      values: pick(raw.values, (v): v is string => typeof v === "string"),
     };
   } catch {
     return EMPTY;
@@ -118,5 +121,7 @@ export function openHint(id: string, count: number) {
   const p = read();
   update({ ...p, hints: { ...p.hints, [id]: count } });
 }
+
+export const saveValues = (values: Record<string, string>) => update({ ...read(), values });
 
 export const resetAll = () => update(EMPTY);

@@ -99,7 +99,7 @@ export function ResetProgress() {
         <AlertDialogHeader>
           <AlertDialogTitle className="font-extrabold">Erase all progress?</AlertDialogTitle>
           <AlertDialogDescription>
-            This clears every finished lesson, solved problem and saved terminal in this browser. There is no reflog for this one.
+            This clears every finished lesson, solved problem, saved terminal and cheat sheet entry in this browser. There is no reflog for this one.
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>

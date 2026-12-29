@@ -30,6 +30,7 @@ npm run build
 | `src/lib/course/lessons.ts` | Lessons: steps, each with a check |
 | `src/lib/course/problems.ts` | Problems: a starting state, goals, hints and an answer |
 | `src/lib/course/session.ts` | Turns the list of things a learner did into a repository |
+| `src/lib/cheats.ts` | The cheat sheet: commands with blanks such as `{branch}` |
 | `src/lib/progress.ts` | Saves that list, and what is finished, in `localStorage` |
 | `src/components/ui` | shadcn/ui primitives |
 | `src/app/globals.css` | Colors, type scale and other design tokens |
