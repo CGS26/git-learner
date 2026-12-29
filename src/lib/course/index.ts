@@ -1,8 +1,11 @@
-import { lessons } from "./lessons";
-import { problems } from "./problems";
-import type { Playground } from "./types";
+import { lessons as basics } from "./lessons";
+import { moreLessons } from "./lessons-more";
+import { problems as classics } from "./problems";
+import { moreProblems } from "./problems-more";
+import type { Lesson, Level, Playground, Problem } from "./types";
 
-export { lessons, problems };
+export const lessons: Lesson[] = [...basics, ...moreLessons];
+export const problems: Problem[] = (["Warm-up", "Tricky", "Nasty"] as Level[]).flatMap((level) => [...classics, ...moreProblems].filter((p) => p.level === level));
 
 export const PLAYGROUND_URL = "https://git.example/you/playground.git";
 

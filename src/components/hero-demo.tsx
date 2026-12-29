@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { CommitGraph } from "@/components/commit-graph";
+import { GitEditor } from "@/components/file-editor";
 import { Terminal } from "@/components/terminal";
 import { apply, begin } from "@/lib/course/session";
 import type { Playground } from "@/lib/course/types";
@@ -32,6 +33,7 @@ export function HeroDemo() {
         placeholder="git merge idea"
         className="h-48"
       />
+      <GitEditor session={session} onDone={(event) => setSession((s) => apply(demo, s, event))} />
     </div>
   );
 }

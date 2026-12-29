@@ -1,6 +1,8 @@
 # Git Learner
 
-Learn git by breaking it. An interactive git terminal in your browser with 14 lessons, 20 broken repos to fix, and a live commit graph. No login, no install.
+Learn git by breaking it. An interactive git terminal in your browser with 28 lessons, 32 broken repos to fix, and a live commit graph. No login, no install.
+
+Try it at https://git-learner.cgsushant.com
 
 Everything runs in the browser, with no server. Progress is kept in the browser's `localStorage`.
 
@@ -20,17 +22,19 @@ npm run lint
 npm run build
 ```
 
-`npm test` needs git installed. `tests/parity.test.ts` runs the same scripts through the simulator and through real git, in temporary folders, and compares them after every command.
+`npm test` needs git installed. The two `tests/parity*.test.ts` files run the same scripts through the simulator and through real git, in temporary folders, and compare them after every command.
 
 ## Where things are
 
 | Path | What it holds |
 | --- | --- |
 | `src/lib/git` | The git simulator. Plain functions over a JSON `Repo`, no React |
-| `src/lib/course/lessons.ts` | Lessons: steps, each with a check |
-| `src/lib/course/problems.ts` | Problems: a starting state, goals, hints and an answer |
+| `src/lib/git/shell.ts` | The terminal: folders, pipes, variables, hooks and small scripts |
+| `src/lib/course/lessons.ts`, `lessons-more.ts` | Lessons: steps, each with a check |
+| `src/lib/course/problems.ts`, `problems-more.ts` | Problems: a starting state, goals, hints and an answer |
 | `src/lib/course/session.ts` | Turns the list of things a learner did into a repository |
-| `src/lib/cheats.ts` | The cheat sheet: commands with blanks such as `{branch}` |
+| `src/lib/guides.ts` | The cheat sheet: situations and what to do, step by step |
+| `src/lib/cheats.ts` | The cheat sheet: the list of commands, with blanks such as `{branch}` |
 | `src/lib/progress.ts` | Saves that list, and what is finished, in `localStorage` |
 | `src/components/ui` | shadcn/ui primitives |
 | `src/app/globals.css` | Colors, type scale and other design tokens |
@@ -41,4 +45,6 @@ Append an entry to `problems.ts`. `seed` builds the broken repository from ordin
 
 ## Limits of the simulator
 
-It covers 31 git commands with their common options. Commands that need a text editor (`git rebase -i`, `git commit` without `-m`), pipes and `cd` are not included, and the terminal says so when you try them.
+It covers 62 git commands with their common options, including worktrees, submodules, interactive rebase, `git add -p`, hooks and the commands underneath. The terminal has folders, pipes, `$( )` and a small set of shell tools.
+
+It does not have shell loops, background jobs, or every option of every command. When an option is missing, the terminal says so. Commit hashes are made up, while file and folder hashes are the real ones. Shallow and partial clones, `git bundle`, `git archive` and `git filter-repo` appear in the cheat sheet only.

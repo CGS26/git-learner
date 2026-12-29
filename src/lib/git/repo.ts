@@ -1,14 +1,8 @@
-import { changedPaths, mergeText } from "./diff";
-import { GitError, type Commit, type Conflict, type Repo, type Tree } from "./types";
+import { changedPaths, mergeText, type MergeLabels } from "./diff";
+import { GitError, type Checkout, type Commit, type Conflict, type Repo, type Tree } from "./types";
 
-export function emptyRepo(dir = "project"): Repo {
+export function emptyCheckout(): Checkout {
   return {
-    dir,
-    initialized: false,
-    commits: {},
-    branches: {},
-    tags: {},
-    tagNotes: {},
     head: { kind: "branch", name: "main" },
     index: {},
     work: {},
@@ -16,14 +10,102 @@ export function emptyRepo(dir = "project"): Repo {
     op: null,
     origHead: null,
     previous: null,
+    reflog: [],
+    bisect: null,
+    dirs: [],
+    sparse: null,
+    modules: {},
+    watching: {},
+  };
+}
+
+/** Make another worktree the current one. */
+export function enterWorktree(r: Repo, dir: string) {
+  if (dir === r.dir) return;
+  const next = r.others[dir];
+  const mine = Object.fromEntries(Object.keys(emptyCheckout()).map((k) => [k, r[k as keyof Checkout]]));
+  r.others[r.dir] = mine as unknown as Checkout;
+  delete r.others[dir];
+  Object.assign(r, next);
+  r.dir = dir;
+  r.cwd = "";
+}
+
+/** The worktree that has a branch checked out, other than this one. */
+export const branchInUse = (r: Repo, branch: string) =>
+  Object.keys(r.others).find((d) => {
+    const { head } = r.others[d];
+    return head.kind === "branch" && head.name === branch;
+  });
+
+/** The submodule the user is standing in, if any. */
+export const moduleAt = (r: Repo, path = r.cwd) =>
+  Object.keys(r.modules).find((m) => r.work[m] !== undefined && (path === m || path.startsWith(m + "/")));
+
+/** The repository that commands act on: this one, or the submodule around the current folder. */
+export function activeRepo(r: Repo): Repo {
+  const path = r.atHome ? undefined : moduleAt(r);
+  return path === undefined ? r : activeRepo({ ...r.modules[path], commits: r.commits, hosted: r.hosted, cwd: r.cwd.slice(path.length + 1) });
+}
+
+/** Join a typed path to a folder. Undefined when it climbs out of the project. */
+export function joinPath(cwd: string, path: string): string | undefined {
+  const out = cwd ? cwd.split("/") : [];
+  for (const part of path.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part !== "..") out.push(part);
+    else if (out.pop() === undefined) return undefined;
+  }
+  return out.join("/");
+}
+
+/** A path as seen from the current folder. */
+export function relativePath(cwd: string, path: string): string {
+  if (!cwd) return path;
+  const from = cwd.split("/");
+  const to = path.split("/");
+  while (from.length && to.length > 1 && from[0] === to[0]) {
+    from.shift();
+    to.shift();
+  }
+  return "../".repeat(from.length) + to.join("/");
+}
+
+/** Is a tracked path inside the folders that sparse-checkout keeps? */
+export function inSparse(r: Repo, path: string): boolean {
+  if (!r.sparse) return true;
+  const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+  return dir === "" || r.sparse.some((s) => dir === s || dir.startsWith(s + "/") || s.startsWith(dir + "/"));
+}
+
+export function emptyRepo(dir = "project"): Repo {
+  return {
+    dir,
+    mainDir: dir,
+    cwd: "",
+    atHome: false,
+    others: {},
+    editor: null,
+    prompt: null,
+    notes: {},
+    hooks: {},
+    trees: {},
+    resolutions: {},
+    lastMessage: "",
+    vars: {},
+    pending: [],
+    ...emptyCheckout(),
+    initialized: false,
+    commits: {},
+    branches: {},
+    tags: {},
+    tagNotes: {},
     remotes: {},
     remoteRefs: {},
     upstream: {},
     hosted: {},
     stash: [],
-    reflog: [],
     config: {},
-    bisect: null,
     clock: 0,
   };
 }
@@ -123,6 +205,8 @@ function resolveName(r: Repo, name: string): string | undefined {
   if (log) return r.reflog[Number(log[1])]?.id;
   const direct = r.branches[name] ?? r.tags[name] ?? r.remoteRefs[name];
   if (direct) return direct;
+  const full = /^(?:refs\/)?(heads|tags|remotes)\/(.+)$/.exec(name);
+  if (full) return { heads: r.branches, tags: r.tags, remotes: r.remoteRefs }[full[1]]![full[2]];
   if (/^[0-9a-f]{4,40}$/.test(name)) {
     const hits = Object.keys(r.commits).filter((id) => id.startsWith(name));
     if (hits.length === 1) return hits[0];
@@ -204,7 +288,10 @@ export interface Status {
 
 export function getStatus(r: Repo): Status {
   const tracked: Tree = {};
-  for (const p of Object.keys(r.index)) if (r.work[p] !== undefined) tracked[p] = r.work[p];
+  for (const p of Object.keys(r.index)) {
+    if (r.work[p] !== undefined) tracked[p] = r.work[p];
+    else if (!inSparse(r, p)) tracked[p] = r.index[p];
+  }
   const staged = changes(headTree(r), r.index, r.conflicts);
   const unstaged = changes(r.index, tracked, r.conflicts);
   const untracked = Object.keys(r.work)
@@ -277,7 +364,7 @@ export function mergeTrees(
   base: Tree,
   ours: Tree,
   theirs: Tree,
-  labels: { ours: string; theirs: string },
+  labels: MergeLabels,
 ): MergeResult {
   const res: MergeResult = { tree: { ...ours }, conflicts: {}, marked: {}, notes: [] };
   for (const p of changedPaths(base, theirs)) {
@@ -310,8 +397,8 @@ export function mergeTrees(
 }
 
 /** Merge a change (base -> theirs) onto HEAD, updating index and working files. */
-export function applyChange(r: Repo, base: Tree, theirs: Tree, labels: { ours: string; theirs: string }): MergeResult {
-  const ours = headTree(r);
+export function applyChange(r: Repo, base: Tree, theirs: Tree, labels: MergeLabels, onIndex = false): MergeResult {
+  const ours = onIndex ? { ...r.index } : headTree(r);
   if (changedPaths(ours, r.index).length)
     throw new GitError(
       "error: Your index contains uncommitted changes.\nPlease commit or stash them before you continue.",
@@ -340,6 +427,7 @@ export const visibleTips = (r: Repo) => [
   ...Object.values(r.branches),
   ...Object.values(r.tags),
   ...Object.values(r.remoteRefs),
+  ...Object.values(r.others).map((o) => (o.head.kind === "detached" ? o.head.id : undefined)),
 ];
 
 /** Commit on a pretend server as somebody else. Used to set up exercises. */

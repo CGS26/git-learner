@@ -7,7 +7,7 @@ export function toLines(text: string | undefined): string[] {
   return lines;
 }
 
-const fromLines = (lines: string[]) => (lines.length ? lines.join("\n") + "\n" : "");
+export const fromLines = (lines: string[]) => (lines.length ? lines.join("\n") + "\n" : "");
 
 /** For each line of a, the index of its partner in b, or -1. Longest common subsequence. */
 export function matchLines(a: string[], b: string[]): number[] {
@@ -28,9 +28,9 @@ export function matchLines(a: string[], b: string[]): number[] {
   return match;
 }
 
-type Edit = { op: " " | "+" | "-"; text: string; a: number; b: number };
+export type Edit = { op: " " | "+" | "-"; text: string; a: number; b: number };
 
-function edits(a: string[], b: string[]): Edit[] {
+export function edits(a: string[], b: string[]): Edit[] {
   const match = matchLines(a, b);
   const out: Edit[] = [];
   let j = 0;
@@ -48,6 +48,38 @@ function edits(a: string[], b: string[]): Edit[] {
 
 const CONTEXT = 3;
 
+/** Runs of neighbouring changed lines, as [first, last] positions in the edit list. */
+export function changeBlocks(list: Edit[]): [number, number][] {
+  const out: [number, number][] = [];
+  list.forEach((e, i) => {
+    if (e.op === " ") return;
+    const last = out[out.length - 1];
+    if (last && last[1] === i - 1) last[1] = i;
+    else out.push([i, i]);
+  });
+  return out;
+}
+
+/** Group change blocks into the hunks a diff would show. */
+export function hunkBlocks(blocks: [number, number][]): number[][] {
+  const out: number[][] = [];
+  blocks.forEach(([first], i) => {
+    if (i && first - blocks[i - 1][1] <= CONTEXT * 2 + 1) out[out.length - 1].push(i);
+    else out.push([i]);
+  });
+  return out;
+}
+
+export function showHunk(list: Edit[], first: number, last: number): Line[] {
+  const hunk = list.slice(Math.max(0, first - CONTEXT), last + CONTEXT + 1);
+  const range = (at: number, count: number) => `${count === 0 ? at : at + 1}${count === 1 ? "" : `,${count}`}`;
+  const count = (skip: string) => hunk.filter((e) => e.op !== skip).length;
+  return [
+    { text: `@@ -${range(hunk[0].a, count("+"))} +${range(hunk[0].b, count("-"))} @@`, tone: "dim" },
+    ...hunk.map((e): Line => ({ text: e.op + e.text, tone: e.op === "+" ? "add" : e.op === "-" ? "del" : undefined })),
+  ];
+}
+
 export function diffFile(path: string, before: string | undefined, after: string | undefined): Line[] {
   if (before === after) return [];
   const out: Line[] = [{ text: `diff --git a/${path} b/${path}`, tone: "strong" }];
@@ -64,18 +96,10 @@ export function diffFile(path: string, before: string | undefined, after: string
       k++;
       continue;
     }
-    const start = Math.max(0, k - CONTEXT);
     let last = k;
     for (let n = k; n < list.length && n - last <= CONTEXT * 2; n++) if (list[n].op !== " ") last = n;
     const end = Math.min(list.length, last + CONTEXT + 1);
-    const hunk = list.slice(start, end);
-    const range = (first: number, count: number) =>
-      `${count === 0 ? first : first + 1}${count === 1 ? "" : `,${count}`}`;
-    const aCount = hunk.filter((e) => e.op !== "+").length;
-    const bCount = hunk.filter((e) => e.op !== "-").length;
-    out.push({ text: `@@ -${range(hunk[0].a, aCount)} +${range(hunk[0].b, bCount)} @@`, tone: "dim" });
-    for (const e of hunk)
-      out.push({ text: e.op + e.text, tone: e.op === "+" ? "add" : e.op === "-" ? "del" : undefined });
+    out.push(...showHunk(list, k, last));
     k = end;
   }
   return out;
@@ -95,12 +119,19 @@ export function countChanges(before: string | undefined, after: string | undefin
 
 const same = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
+export interface MergeLabels {
+  ours: string;
+  theirs: string;
+  /** Settle conflicting lines in favor of one side (merge -X). */
+  favor?: "ours" | "theirs";
+}
+
 /** Three-way line merge, with git-style conflict markers where both sides changed. */
 export function mergeText(
   baseText: string | undefined,
   oursText: string,
   theirsText: string,
-  labels: { ours: string; theirs: string },
+  labels: MergeLabels,
 ): { text: string; conflict: boolean } {
   const base = toLines(baseText);
   const ours = toLines(oursText);
@@ -129,6 +160,7 @@ export function mergeText(
     let T = theirs.slice(t, tEnd);
     if (same(O, B)) out.push(...T);
     else if (same(T, B) || same(O, T)) out.push(...O);
+    else if (labels.favor) out.push(...(labels.favor === "ours" ? O : T));
     else {
       conflict = true;
       const tail: string[] = [];

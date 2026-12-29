@@ -1,5 +1,6 @@
-import { run } from "@/lib/git/shell";
-import { currentBranch, headId, short } from "@/lib/git/repo";
+import { writeFile } from "@/lib/git/files";
+import { finishEdit, promptOf, run } from "@/lib/git/shell";
+import { activeRepo } from "@/lib/git/repo";
 import type { Line, Repo } from "@/lib/git/types";
 import type { Context, Exercise, SessionEvent } from "./types";
 import { World } from "./world";
@@ -17,6 +18,8 @@ export interface Session {
   step: number;
   /** Commands since the current step began. */
   ran: string[];
+  /** The same, with the refused ones. */
+  tried: string[];
   goals: boolean[];
   done: boolean;
   events: SessionEvent[];
@@ -24,13 +27,7 @@ export interface Session {
   open?: string;
 }
 
-export function promptOf(r: Repo): string {
-  if (!r.initialized) return `~/${r.dir} $`;
-  const where = currentBranch(r) ?? (headId(r) ? short(headId(r)!) : "?");
-  return `~/${r.dir} (${where}${r.op ? `|${r.op.type.toUpperCase()}` : r.bisect ? "|BISECT" : ""}) $`;
-}
-
-const context = (s: Session): Context => ({ start: s.start, ran: (p) => s.ran.some((c) => p.test(c)) });
+const context = (s: Session): Context => ({ start: s.start, ran: (p) => s.ran.some((c) => p.test(c)), tried: (p) => s.tried.some((c) => p.test(c)) });
 
 function judge(ex: Exercise, s: Session): Session {
   if (ex.kind === "problem") {
@@ -43,7 +40,7 @@ function judge(ex: Exercise, s: Session): Session {
       const step = next.step + 1;
       const world = new World(next.repo);
       ex.steps[step]?.before?.(world);
-      next = { ...next, step, ran: [], repo: world.repo, done: step === ex.steps.length };
+      next = { ...next, step, ran: [], tried: [], repo: world.repo, done: step === ex.steps.length };
     }
     return next;
   }
@@ -54,7 +51,7 @@ export function begin(ex: Exercise): Session {
   const world = new World();
   ex.seed(world);
   const s: Session = {
-    start: world.repo, repo: world.repo, lines: [], step: 0, ran: [], goals: [], done: false, events: [],
+    start: world.repo, repo: world.repo, lines: [], step: 0, ran: [], tried: [], goals: [], done: false, events: [],
   };
   return ex.kind === "problem" ? judge(ex, s) : s;
 }
@@ -66,19 +63,27 @@ export function apply(ex: Exercise, s: Session, event: SessionEvent): Session {
   const events = [...s.events, event];
   if ("file" in event) {
     const repo = structuredClone(s.repo);
-    repo.work[event.file] = event.text;
+    writeFile(repo, event.file, event.text);
     const lines = [...s.lines, { text: `saved ${event.file} in the editor`, tone: "dim" as const }];
     return judge(ex, { ...s, repo, lines, events, open: undefined });
+  }
+  if ("editor" in event) {
+    const res = finishEdit(s.repo, event.editor);
+    const { path } = activeRepo(s.repo).editor ?? { path: "the file" };
+    const note: TermLine = { text: `closed ${path} in the editor`, tone: "dim" };
+    return judge(ex, { ...s, repo: res.repo, lines: [...s.lines, note, ...res.lines], ran: res.ok ? [...s.ran, "editor"] : s.ran, events, open: undefined });
   }
   const res = run(s.repo, event.cmd);
   const typed: TermLine = { text: event.cmd, tone: "cmd", prompt: promptOf(s.repo) };
   const clear = res.effect && "clear" in res.effect;
+  const typedNow = event.cmd.split(/&&|;/).map(squeeze);
   return judge(ex, {
     ...s,
     repo: res.repo,
     lines: clear ? [] : [...s.lines, typed, ...res.lines],
     // A refused command should not count as having done the step.
-    ran: res.ok ? [...s.ran, ...event.cmd.split(/&&|;/).map(squeeze)] : s.ran,
+    ran: res.ok ? [...s.ran, ...typedNow] : s.ran,
+    tried: [...s.tried, ...typedNow],
     events,
     open: res.effect && "open" in res.effect ? res.effect.open : undefined,
   });

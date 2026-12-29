@@ -1,7 +1,7 @@
 import { commitOnServer, emptyRepo, normalize, resolve, subject, ancestors, newestFirst, getStatus } from "@/lib/git/repo";
 import { run } from "@/lib/git/shell";
-import type { Repo } from "@/lib/git/types";
-import type { SessionEvent } from "./types";
+import type { Checkout, Repo } from "@/lib/git/types";
+import type { Move, SessionEvent } from "./types";
 
 /** Builds the starting state of an exercise with ordinary commands. */
 export class World {
@@ -41,6 +41,9 @@ export class World {
 export const cmds = (...list: string[]): SessionEvent[] => list.map((cmd) => ({ cmd }));
 export const save = (file: string, text: string): SessionEvent => ({ file, text: normalize(text) });
 
+/** A change to make in the editor that git opened, in words and as pattern swaps for the tests. */
+export const edit = (say: string, ...swaps: [string, string][]): Move => ({ say, swaps });
+
 /* Questions the checks ask about a repository. */
 
 export const subjects = (r: Repo, rev: string) => {
@@ -51,6 +54,7 @@ export const fileAt = (r: Repo, rev: string, path: string): string | undefined =
   const id = resolve(r, rev);
   return id ? r.commits[id].tree[path] : undefined;
 };
+export const checkoutOf = (r: Repo, dir: string): Checkout | undefined => (r.dir === dir ? r : r.others[dir]);
 export const on = (r: Repo, branch: string) => r.head.kind === "branch" && r.head.name === branch;
 export const settled = (r: Repo) => getStatus(r).clean && !r.op;
 export const parentsOf = (r: Repo, rev: string) => {

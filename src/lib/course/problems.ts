@@ -250,7 +250,7 @@ export const problems: Problem[] = [
     ],
     hints: ["Move the branch back to `main`, but keep all the changes.", "`git reset --soft` moves the label and leaves everything staged.", "`git reset --soft main`, then commit once."],
     solution: cmds("git reset --soft main", 'git commit -m "Add profile page"'),
-    why: "Real git also offers `git rebase -i` for this, which opens an editor. A soft reset does the same job when you want a single commit.",
+    why: "`git rebase -i` with `fixup` does this too, and lets you choose which commits to join. A soft reset is quicker when you want a single commit.",
   },
   {
     kind: "problem",

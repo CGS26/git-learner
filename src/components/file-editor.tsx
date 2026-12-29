@@ -3,7 +3,9 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { normalize } from "@/lib/git/repo";
+import type { Session } from "@/lib/course/session";
+import type { SessionEvent } from "@/lib/course/types";
+import { activeRepo, normalize } from "@/lib/git/repo";
 
 export interface EditorTarget {
   /** Null means a new file that still needs a name. */
@@ -11,14 +13,21 @@ export interface EditorTarget {
   text: string;
   /** Changes on every opening, so the draft starts fresh. */
   key: number;
+  /** Opened by git, which waits until it is closed. */
+  git?: boolean;
 }
 
-function EditorForm({ target, taken, onSave }: { target: EditorTarget; taken: string[]; onSave: (path: string, text: string) => void }) {
+function EditorForm({ target, taken, onSave, onDiscard }: {
+  target: EditorTarget;
+  taken: string[];
+  onSave: (path: string, text: string) => void;
+  onDiscard?: () => void;
+}) {
   const [name, setName] = useState("");
   const [text, setText] = useState(target.text);
   const path = target.path ?? name.trim().replace(/^(\.?\/)+/, "");
   const clash = target.path === null && taken.includes(path);
-  const valid = /^[^\s/][^\s]*[^\s/]$|^[^\s/]$/.test(path) && !path.startsWith(".git/") && path !== ".git" && !clash;
+  const valid = target.path !== null || /^[^\s/][^\s]*[^\s/]$|^[^\s/]$/.test(path) && !path.startsWith(".git/") && path !== ".git" && !clash;
   const submit = () => valid && onSave(path, normalize(text.replace(/\r\n/g, "\n")));
   return (
     <form
@@ -63,10 +72,25 @@ function EditorForm({ target, taken, onSave }: { target: EditorTarget; taken: st
       />
       <SheetFooter className="px-0">
         <Button type="submit" disabled={!valid}>
-          Save file
+          {target.git ? "Save and close" : "Save file"}
         </Button>
+        {onDiscard && <Button type="button" variant="outline" onClick={onDiscard}>Close without saving</Button>}
       </SheetFooter>
     </form>
+  );
+}
+
+/** The editor that git opens by itself, for a message or a rebase plan. */
+export function GitEditor({ session, onDone }: { session: Session; onDone: (event: SessionEvent) => void }) {
+  const { editor } = activeRepo(session.repo);
+  return (
+    <FileEditor
+      open={!!editor}
+      target={{ path: editor?.path ?? ".git/COMMIT_EDITMSG", text: editor?.text ?? "", key: session.events.length, git: true }}
+      taken={[]}
+      onClose={() => editor && onDone({ editor: editor.text })}
+      onSave={(_, text) => onDone({ editor: text })}
+    />
   );
 }
 
@@ -80,13 +104,20 @@ export function FileEditor({
   onSave: (path: string, text: string) => void;
 }) {
   return (
-    <Sheet open={open} onOpenChange={(next) => !next && onClose()}>
+    <Sheet open={open} onOpenChange={(next, details) => {
+      // A stray click must not end a rebase plan or a commit message.
+      if (!next && (!target.git || details.reason === "close-press")) onClose();
+    }}>
       <SheetContent className="w-full data-[side=right]:w-full data-[side=right]:sm:max-w-xl">
         <SheetHeader>
           <SheetTitle className="font-mono text-base font-extrabold break-all">{target.path ?? "New file"}</SheetTitle>
-          <SheetDescription>Saving writes the file to disk. It does not stage or commit it.</SheetDescription>
+          <SheetDescription>
+            {!target.git ? "Saving writes the file to disk. It does not stage or commit it."
+              : target.path?.endsWith("todo") ? "This is the plan for your rebase, oldest commit first. Change the word at the start of a line, or move and delete lines."
+              : "Git is waiting for a message. Lines that start with # are left out."}
+          </SheetDescription>
         </SheetHeader>
-        <EditorForm key={target.key} target={target} taken={taken} onSave={onSave} />
+        <EditorForm key={target.key} target={target} taken={taken} onSave={onSave} onDiscard={target.git ? onClose : undefined} />
       </SheetContent>
     </Sheet>
   );

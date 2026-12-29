@@ -1,15 +1,24 @@
-import { changedPaths, countChanges, diffFile, toLines, matchLines } from "./diff";
 import {
-  ancestors, applyChange, between, createCommit, currentBranch, getStatus, hardReset, headId, headTree,
-  isAncestor, isIgnored, logRef, matchPath, mergeBase, mergeTrees, moveHead, mustResolve, newestFirst,
+  changeBlocks, changedPaths, countChanges, diffFile, edits, fromLines, hunkBlocks, matchLines, showHunk, toLines,
+} from "./diff";
+import {
+  ancestors, applyChange, between, branchInUse, createCommit, currentBranch, getStatus, hardReset, headId, headTree,
+  isAncestor, isIgnored, relativePath, logRef, matchPath, mergeBase, mergeTrees, moveHead, mustResolve, newestFirst,
   plural, refsAt, resolve, selectPaths, short, subject, switchTree, treeOf, visibleTips, type Change,
 } from "./repo";
-import { GitError, type Commit, type Line, type Operation, type Repo, type Tone, type Tree } from "./types";
+import { isLink } from "./sha1";
+import { GitError, type Commit, type Editor, type Line, type Operation, type PatchPrompt, type Pick, type Repo, type Tone, type Tree } from "./types";
 
 export class Out {
   lines: Line[] = [];
   /** False when a command stops half way, for example on a conflict. */
   ok = true;
+  /** True when the output feeds a pipe or a file, where git leaves out decorations. */
+  piped = false;
+  /** Lines coming in from a pipe. */
+  stdin: string[] | null = null;
+  /** A file the command wants opened in the editor. */
+  open: string | null = null;
   say(text: string, tone?: Tone) {
     for (const line of text.split("\n")) this.lines.push({ text: line, tone });
   }
@@ -18,8 +27,8 @@ export class Out {
   }
 }
 
-type Spec = { flags?: string[]; values?: string[] };
-interface Args {
+export type Spec = { flags?: string[]; values?: string[] };
+export interface Args {
   has: (...names: string[]) => boolean;
   get: (...names: string[]) => string | undefined;
   all: (name: string) => string[];
@@ -28,7 +37,7 @@ interface Args {
   paths: string[] | null;
 }
 
-function parse(cmd: string, argv: string[], spec: Spec): Args {
+export function parse(cmd: string, argv: string[], spec: Spec): Args {
   const flags = new Set(spec.flags);
   const values = new Set(spec.values);
   const found: [string, string][] = [];
@@ -81,14 +90,14 @@ function parse(cmd: string, argv: string[], spec: Spec): Args {
   };
 }
 
-const fail = (message: string): never => {
+export const fail = (message: string): never => {
   throw new GitError(message);
 };
 
-const needHead = (r: Repo): string =>
+export const needHead = (r: Repo): string =>
   headId(r) ?? fail(`fatal: your current branch '${currentBranch(r)}' does not have any commits yet`);
 
-function date(time: number): string {
+export function date(time: number): string {
   // A fixed calendar keeps replays identical: one commit every 37 minutes.
   const d = new Date(Date.UTC(2026, 0, 5, 9, 0) + time * 37 * 60_000);
   const day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getUTCDay()];
@@ -96,7 +105,7 @@ function date(time: number): string {
   return `${day} ${month} ${d.getUTCDate()} ${d.toISOString().slice(11, 19)} ${d.getUTCFullYear()} +0000`;
 }
 
-function diffTrees(out: Out, a: Tree, b: Tree, args?: Args, only?: string[]) {
+export function diffTrees(out: Out, a: Tree, b: Tree, args?: Args, only?: string[]) {
   let paths = changedPaths(a, b);
   if (only?.length) paths = paths.filter((p) => only.some((s) => matchPath(s, p)));
   if (args?.has("--name-only")) return paths.forEach((p) => out.say(p));
@@ -104,7 +113,7 @@ function diffTrees(out: Out, a: Tree, b: Tree, args?: Args, only?: string[]) {
   for (const p of paths) out.add(diffFile(p, a[p], b[p]));
 }
 
-function stat(out: Out, a: Tree, b: Tree, paths = changedPaths(a, b)) {
+export function stat(out: Out, a: Tree, b: Tree, paths = changedPaths(a, b)) {
   if (!paths.length) return;
   const width = Math.max(...paths.map((p) => p.length));
   let added = 0;
@@ -168,9 +177,9 @@ function trackingLines(r: Repo, branch: string): string[] {
   ];
 }
 
-const headAt = (r: Repo) => `HEAD is now at ${short(headId(r)!)} ${subject(r.commits[headId(r)!])}`;
+export const headAt = (r: Repo) => `HEAD is now at ${short(headId(r)!)} ${subject(r.commits[headId(r)!])}`;
 
-function commitSummary(r: Repo, out: Out, id: string) {
+export function commitSummary(r: Repo, out: Out, id: string) {
   const c = r.commits[id];
   const before = treeOf(r, c.parents[0]);
   const where = currentBranch(r) ?? "detached HEAD";
@@ -199,18 +208,42 @@ function requireNoConflicts(r: Repo, verb: string) {
 
 /* ---------- replaying commits: cherry-pick, revert, rebase ---------- */
 
+type Sequence = Exclude<Operation, { type: "merge" }>;
+
+const isMeld = (p: Pick | undefined) => p?.action === "squash" || p?.action === "fixup";
+
+export function openEditor(r: Repo, out: Out, path: string, text: string, resume: Editor["resume"]) {
+  r.editor = { path: `.git/${path}`, text, resume };
+  out.say(`hint: Waiting for your editor to close the file .git/${path}...`, "dim");
+}
+
+/** What a commit changed, honoring -m for merges. */
+function changeOf(r: Repo, op: Sequence, pick: Commit): Tree {
+  return treeOf(r, pick.parents[(op.mainline ?? 1) - 1]);
+}
+
 function runSequence(r: Repo, out: Out) {
   const op = r.op;
   if (!op || op.type === "merge") return;
   while (op.todo.length) {
-    const pick = r.commits[op.todo.shift()!];
-    const parent = treeOf(r, pick.parents[0]);
+    const { action, id } = op.todo.shift()!;
+    if (action === "drop") continue;
+    const pick = r.commits[id];
+    op.action = action;
+    // An untouched commit keeps its hash.
+    if (op.type === "rebase" && !isMeld({ action, id }) && pick.parents.length === 1 && pick.parents[0] === headId(r)) {
+      switchTree(r, headTree(r), pick.tree, "checkout");
+      moveHead(r, id, `rebase (${action}): ${subject(pick)}`);
+      if (pauseAfter(r, out, op, pick)) return;
+      continue;
+    }
+    const parent = changeOf(r, op, pick);
     const name = `${short(pick.id)} (${subject(pick)})`;
     const [base, theirs, label] =
       op.type === "revert" ? [pick.tree, parent, `parent of ${name}`] : [parent, pick.tree, name];
     let res;
     try {
-      res = applyChange(r, base, theirs, { ours: "HEAD", theirs: label });
+      res = applyChange(r, base, theirs, { ours: "HEAD", theirs: label }, op.noCommit);
     } catch (e) {
       if (op.type !== "rebase" && headId(r) === op.orig) r.op = null;
       throw e;
@@ -227,9 +260,11 @@ function runSequence(r: Repo, out: Out) {
           `hint: To go back to the state before, run "git ${op.type} --abort".`,
         "dim",
       );
+      if (op.noCommit) r.op = null;
       return;
     }
-    if (!changedPaths(headTree(r), r.index).length) {
+    if (op.noCommit) continue;
+    if (!changedPaths(headTree(r), r.index).length && !isMeld({ action, id })) {
       if (op.type !== "rebase") {
         op.current = pick.id;
         return stopOnEmpty(out, op);
@@ -237,7 +272,7 @@ function runSequence(r: Repo, out: Out) {
       out.say(`dropping ${pick.id} ${subject(pick)} -- patch contents already upstream`);
       continue;
     }
-    finishPick(r, out, pick);
+    if (finishPick(r, out, pick)) return;
   }
   if (op.type === "rebase") {
     const tip = headId(r)!;
@@ -256,7 +291,7 @@ function revertMessage(c: Commit) {
   return `${again ? `Reapply "${again[1]}"` : `Revert "${subject(c)}"`}\n\nThis reverts commit ${c.id}.`;
 }
 
-function stopOnEmpty(out: Out, op: Exclude<Operation, { type: "merge" }>) {
+function stopOnEmpty(out: Out, op: Sequence) {
   out.ok = false;
   out.say(
     `The previous ${op.type} is now empty, possibly due to conflict resolution:\nthis branch already contains the change.\nUse 'git ${op.type} --skip' to move on.`,
@@ -264,15 +299,60 @@ function stopOnEmpty(out: Out, op: Exclude<Operation, { type: "merge" }>) {
   );
 }
 
-function finishPick(r: Repo, out: Out, pick: Commit, message?: string) {
-  const type = r.op!.type;
-  const text = message ?? (type === "revert" ? revertMessage(pick) : pick.message);
-  const id = createCommit(r, [needHead(r)], text, r.index, type === "revert" ? undefined : pick.author);
-  moveHead(r, id, `${type === "rebase" ? "rebase (pick)" : type}: ${text.split("\n")[0]}`);
-  if (type !== "rebase") commitSummary(r, out, id);
+/** Replace the commit HEAD points at. */
+function amendHead(r: Repo, message: string, log: string) {
+  const old = r.commits[needHead(r)];
+  const id = createCommit(r, old.parents, message, r.index, old.author);
+  moveHead(r, id, log);
+  return id;
 }
 
-function sequencerFlags(r: Repo, out: Out, args: Args, type: "cherry-pick" | "revert" | "rebase"): boolean {
+/** Stop for the user when the to-do line asks for it. True means the sequence is paused. */
+function pauseAfter(r: Repo, out: Out, op: Sequence, pick: Commit): boolean {
+  if (op.action === "edit") {
+    op.stopped = headId(r)!;
+    out.say(
+      `Stopped at ${short(headId(r)!)}...  ${subject(pick)}\nYou can amend the commit now, with\n\n  git commit --amend\n\nOnce you are satisfied with your changes, run\n\n  git rebase --continue`,
+    );
+    return true;
+  }
+  if (op.action === "reword") {
+    openEditor(r, out, "COMMIT_EDITMSG", `${r.commits[headId(r)!].message}\n${EDIT_NOTE}`, { type: "reword" });
+    return true;
+  }
+  return false;
+}
+
+/** Commit the replayed change. True means the sequence has to pause. */
+function finishPick(r: Repo, out: Out, pick: Commit): boolean {
+  const op = r.op as Sequence;
+  if (isMeld({ action: op.action ?? "pick", id: pick.id })) {
+    const target = r.commits[needHead(r)];
+    op.meld ??= { messages: [target.message], ask: false };
+    if (op.action === "squash") {
+      op.meld.messages.push(pick.message.replace(/^squash! .*\n*/, "") || pick.message);
+      op.meld.ask = true;
+    }
+    amendHead(r, target.message, `rebase (${op.action}): ${subject(target)}`);
+    if (isMeld(op.todo[0])) return false;
+    const { ask, messages } = op.meld;
+    op.meld = undefined;
+    if (!ask) return false;
+    const text = messages.map((m, i) => `# This is ${i ? `commit message #${i + 1}` : "the 1st commit message"}:\n\n${m}\n`).join("\n");
+    openEditor(r, out, "COMMIT_EDITMSG", `# This is a combination of ${messages.length} commits.\n${text}\n${EDIT_NOTE}`, { type: "reword" });
+    return true;
+  }
+  const text =
+    op.type === "revert" ? revertMessage(pick)
+    : op.note ? `${pick.message}\n\n(cherry picked from commit ${pick.id})`
+    : pick.message;
+  const id = createCommit(r, [needHead(r)], text, r.index, op.type === "revert" ? undefined : pick.author);
+  moveHead(r, id, `${op.type === "rebase" ? "rebase (pick)" : op.type}: ${text.split("\n")[0]}`);
+  if (op.type !== "rebase") commitSummary(r, out, id);
+  return pauseAfter(r, out, op, pick);
+}
+
+function sequencerFlags(r: Repo, out: Out, args: Args, type: Sequence["type"]): boolean {
   if (!args.has("--continue", "--abort", "--skip", "--quit")) return false;
   const op = r.op;
   if (!op || op.type !== type)
@@ -294,14 +374,149 @@ function sequencerFlags(r: Repo, out: Out, args: Args, type: "cherry-pick" | "re
       stopOnEmpty(out, op);
       return true;
     }
-    if (op.current && !empty) finishPick(r, out, r.commits[op.current]);
+    if (op.current) {
+      const pick = r.commits[op.current];
+      op.current = null;
+      if ((!empty || isMeld({ action: op.action ?? "pick", id: pick.id })) && finishPick(r, out, pick)) return true;
+    } else if (op.stopped) {
+      if (getStatus(r).unstaged.length)
+        fail("error: you have unstaged changes.\nhint: commit or stash them, or stage them to add them to the commit you are editing.");
+      if (!empty) {
+        if (headId(r) !== op.stopped)
+          fail("error: you have staged changes in your working tree.\nhint: commit them first with 'git commit', then run 'git rebase --continue'.");
+        amendHead(r, r.commits[op.stopped].message, "rebase (continue)");
+      }
+    }
   }
   op.current = null;
+  op.stopped = undefined;
   runSequence(r, out);
   return true;
 }
 
+/* ---------- the text editor ---------- */
+
+const EDIT_NOTE =
+  "\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n#";
+
+const stripComments = (text: string) =>
+  text.split("\n").filter((l) => !l.startsWith("#")).map((l) => l.trimEnd()).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+
+/** Carry on with the command that opened the editor. */
+export function closeEditor(r: Repo, text: string, out: Out) {
+  const { resume, text: before } = r.editor!;
+  r.editor = null;
+  if (resume.type === "todo") return startInteractive(r, out, resume, text);
+  const message = stripComments(text);
+  if (resume.type === "reword") {
+    // Mid-rebase there is no commit to abort, so an empty message keeps the old one.
+    amendHead(r, message || stripComments(before), "rebase (reword)");
+    return runSequence(r, out);
+  }
+  if (!message) fail(resume.type === "tag" ? "fatal: no tag message?" : "Aborting commit due to empty commit message.");
+  COMMANDS[resume.type].run(r, [...resume.argv, "-m", message], out);
+}
+
+const ACTIONS: Record<string, Pick["action"]> = {
+  p: "pick", r: "reword", e: "edit", s: "squash", f: "fixup", d: "drop",
+};
+
+const TODO_HELP = `
+# Commands:
+# p, pick <commit> = use commit
+# r, reword <commit> = use commit, but edit the commit message
+# e, edit <commit> = use commit, but stop for amending
+# s, squash <commit> = use commit, but meld into previous commit
+# f, fixup <commit> = like "squash" but keep only the previous message
+# d, drop <commit> = remove commit
+#
+# These lines can be re-ordered; they are executed from top to bottom.
+# If you remove a line here THAT COMMIT WILL BE LOST.
+# However, if you remove everything, the rebase will be aborted.
+`;
+
+function startInteractive(r: Repo, out: Out, at: { upstream: string | null; onto: string | null }, text: string) {
+  const todo = stripComments(text).split("\n").filter((l) => l.trim() && l.trim() !== "noop").map((line): Pick => {
+    const [word, rev] = line.trim().split(/\s+/);
+    const action = ACTIONS[word] ?? Object.values(ACTIONS).find((a) => a === word);
+    if (!action) return fail(`error: invalid command '${word}'\nerror: invalid line: ${line}\nThe rebase was not started. Run it again to retry.`);
+    const id = rev && resolve(r, rev);
+    if (!id) return fail(`error: could not parse '${rev ?? ""}'\nerror: invalid line: ${line}\nThe rebase was not started. Run it again to retry.`);
+    return { action, id };
+  });
+  if (!todo.length) fail("error: nothing to do");
+  if (isMeld(todo.find((t) => t.action !== "drop"))) fail("error: cannot 'squash' or 'fixup' without a previous commit");
+  startRebase(r, out, at.onto, todo);
+}
+
+/** Put "fixup!" and "squash!" commits behind the commit they name. */
+function autosquash(r: Repo, picks: Pick[]): Pick[] {
+  const out: Pick[] = [];
+  for (const p of picks) {
+    const m = /^(fixup|squash)! (.*)$/.exec(subject(r.commits[p.id]));
+    const at = m ? out.findIndex((o) => subject(r.commits[o.id]) === m[2] || o.id.startsWith(m[2])) : -1;
+    if (!m || at < 0) {
+      out.push(p);
+      continue;
+    }
+    let end = at + 1;
+    while (isMeld(out[end])) end++;
+    out.splice(end, 0, { action: m[1] as "fixup" | "squash", id: p.id });
+  }
+  return out;
+}
+
+function startRebase(r: Repo, out: Out, onto: string | null, todo: Pick[]) {
+  const orig = needHead(r);
+  const branch = currentBranch(r);
+  // With --root there is nothing below the first commit, so begin on that commit itself.
+  const first = onto ?? todo.find((t) => t.action !== "drop")!.id;
+  if (!onto) {
+    if (r.commits[first].parents.length) fail("error: with --root, this terminal can only start from the original first commit");
+    const at = todo.findIndex((t) => t.id === first);
+    const [{ action }] = todo.splice(0, at + 1);
+    if (action !== "pick") todo.unshift({ action, id: first });
+  }
+  switchTree(r, treeOf(r, orig), treeOf(r, first), "checkout");
+  r.origHead = orig;
+  r.head = { kind: "detached", id: first };
+  logRef(r, first, `rebase (start): checkout ${short(first)}`);
+  r.op = { type: "rebase", orig, todo, current: null, branch };
+  if (!onto && todo[0]?.id === first) {
+    const { action } = todo.shift()!;
+    r.op.action = action;
+    if (pauseAfter(r, out, r.op, r.commits[first])) return;
+  }
+  runSequence(r, out);
+}
+
+/* ---------- hooks ---------- */
+
+type HookRunner = (r: Repo, script: string, args: string[], out: Out) => boolean;
+let hookRunner: HookRunner = () => true;
+/** The shell registers itself here, since it already depends on this file. */
+export const setHookRunner = (runner: HookRunner) => void (hookRunner = runner);
+
+function runHook(r: Repo, name: string, out: Out): boolean {
+  const shared = r.config["core.hooksPath"]?.replace(/\/$/, "");
+  const text = shared ? r.work[`${shared}/${name}`] : undefined;
+  const hook = shared ? (text === undefined ? undefined : { text, exec: true }) : r.hooks[name];
+  if (!hook) return true;
+  if (!hook.exec) {
+    out.say(`hint: The '.git/hooks/${name}' hook was ignored because it's not set as executable.\nhint: Run: chmod +x .git/hooks/${name}`, "dim");
+    return true;
+  }
+  if (hookRunner(r, hook.text, name === "commit-msg" ? [".git/COMMIT_EDITMSG"] : [], out)) return true;
+  out.ok = false;
+  return false;
+}
+
 /* ---------- moving HEAD ---------- */
+
+export function notInUse(r: Repo, branch: string) {
+  const dir = branchInUse(r, branch);
+  if (dir) fail(`fatal: '${branch}' is already used by worktree at '~/${dir}'`);
+}
 
 function guardOperation(r: Repo, action: string) {
   if (Object.keys(r.conflicts).length)
@@ -315,7 +530,8 @@ function guardOperation(r: Repo, action: string) {
     );
 }
 
-function goTo(r: Repo, out: Out, target: { branch: string } | { commit: string }, force = false, label?: string) {
+export function goTo(r: Repo, out: Out, target: { branch: string } | { commit: string }, force = false, label?: string) {
+  if ("branch" in target) notInUse(r, target.branch);
   const from = r.head;
   const fromId = headId(r);
   const id = "branch" in target ? r.branches[target.branch] : target.commit;
@@ -341,14 +557,14 @@ function goTo(r: Repo, out: Out, target: { branch: string } | { commit: string }
   }
 }
 
-function checkBranchName(r: Repo, name: string | undefined) {
+export function checkBranchName(r: Repo, name: string | undefined) {
   if (!name) return fail("fatal: branch name required");
   if (!/^[A-Za-z0-9_][\w./-]*$/.test(name) || /\.\.|\/$|\.lock$|\/\/|\.$/.test(name) || name === "HEAD")
     return fail(`fatal: '${name}' is not a valid branch name`);
   return name;
 }
 
-function newBranch(r: Repo, out: Out, name: string, start: string | undefined, force: boolean) {
+export function newBranch(r: Repo, out: Out, name: string, start: string | undefined, force: boolean) {
   checkBranchName(r, name);
   if (r.branches[name] && !force) fail(`fatal: a branch named '${name}' already exists`);
   if (!headId(r) && !start) return void (r.head = { kind: "branch", name });
@@ -359,7 +575,7 @@ function newBranch(r: Repo, out: Out, name: string, start: string | undefined, f
   }
 }
 
-function switchTo(r: Repo, out: Out, name: string, opts: { detach: boolean; allowCommit: boolean; force: boolean }) {
+export function switchTo(r: Repo, out: Out, name: string, opts: { detach: boolean; allowCommit: boolean; force: boolean }) {
   if (name === "-") name = r.previous ?? fail("fatal: invalid reference: -");
   if (!opts.detach && currentBranch(r) === name && r.branches[name]) {
     if (opts.force) hardReset(r, headTree(r));
@@ -425,11 +641,11 @@ function takeSide(r: Repo, side: "ours" | "theirs", specs: string[]) {
 
 /* ---------- history output ---------- */
 
-function decorate(refs: string[] | undefined) {
+export function decorate(refs: string[] | undefined) {
   return refs?.length ? ` (${refs.join(", ")})` : "";
 }
 
-function describe(r: Repo, out: Out, c: Commit, prefix = "", refs?: string[]) {
+export function describe(r: Repo, out: Out, c: Commit, prefix = "", refs?: string[]) {
   out.say(`${prefix}commit ${c.id}${decorate(refs)}`, "strong");
   const pad = prefix.replace("*", "|");
   if (c.parents.length > 1) out.say(`${pad}Merge: ${c.parents.map(short).join(" ")}`);
@@ -437,9 +653,10 @@ function describe(r: Repo, out: Out, c: Commit, prefix = "", refs?: string[]) {
   out.say(`${pad}Date:   ${date(c.time)}`);
   out.say(pad.trimEnd());
   c.message.split("\n").forEach((l) => out.say(`${pad}    ${l}`));
+  if (r.notes[c.id] !== undefined) out.say(`${pad}\n${pad}Notes:\n${r.notes[c.id].split("\n").map((l) => `${pad}    ${l}`).join("\n")}`);
 }
 
-function range(r: Repo, revs: string[]): Commit[] {
+export function range(r: Repo, revs: string[]): Commit[] {
   const include: string[] = [];
   const exclude: string[] = [];
   for (const rev of revs) {
@@ -481,7 +698,7 @@ function topological(list: Commit[]): Commit[] {
 
 const isRevish = (r: Repo, arg: string) => /\.\./.test(arg) || arg.startsWith("^") || !!resolve(r, arg);
 
-function splitRevs(r: Repo, args: Args): { revs: string[]; paths: string[] } {
+export function splitRevs(r: Repo, args: Args): { revs: string[]; paths: string[] } {
   if (args.paths) return { revs: args.rest, paths: args.paths };
   const at = args.rest.findIndex((a) => !isRevish(r, a));
   if (at === -1) return { revs: args.rest, paths: [] };
@@ -493,7 +710,7 @@ function splitRevs(r: Repo, args: Args): { revs: string[]; paths: string[] } {
 
 /* ---------- remotes ---------- */
 
-function server(r: Repo, name: string) {
+export function server(r: Repo, name: string) {
   const url = r.remotes[name];
   if (!url)
     return fail(
@@ -533,9 +750,14 @@ function fetchRemote(r: Repo, out: Out, name: string, prune: boolean) {
   }
 }
 
-function mergeInto(
+function favorOf(value: string | undefined) {
+  if (value === undefined || value === "ours" || value === "theirs") return value;
+  return fail(`fatal: unknown strategy option: -X${value}`);
+}
+
+export function mergeInto(
   r: Repo, out: Out, theirs: string,
-  opts: { label: string; message: string; noFf?: boolean; ffOnly?: boolean; squash?: boolean; noCommit?: boolean; log: string },
+  opts: { label: string; message: string; noFf?: boolean; ffOnly?: boolean; squash?: boolean; noCommit?: boolean; favor?: "ours" | "theirs"; log: string },
 ) {
   if (r.op?.type === "merge" || Object.keys(r.conflicts).length)
     fail("error: Merging is not possible because you have unmerged files.\nfatal: Exiting because of an unresolved conflict.");
@@ -560,7 +782,7 @@ function mergeInto(
   if (opts.ffOnly) fail("fatal: Not possible to fast-forward, aborting.");
   const base = mergeBase(r, ours, theirs);
   if (!base) fail("fatal: refusing to merge unrelated histories");
-  const res = applyChange(r, treeOf(r, base), treeOf(r, theirs), { ours: "HEAD", theirs: opts.label });
+  const res = applyChange(r, treeOf(r, base), treeOf(r, theirs), { ours: "HEAD", theirs: opts.label, favor: opts.favor });
   res.notes.forEach((n) => out.say(n, n.startsWith("CONFLICT") ? "err" : undefined));
   r.origHead = ours;
   const conflicted = Object.keys(res.conflicts).length > 0;
@@ -578,23 +800,97 @@ function mergeInto(
   stat(out, treeOf(r, ours), treeOf(r, id));
 }
 
-function rebaseOnto(r: Repo, out: Out, upstream: string, onto: string) {
+export function rebaseOnto(
+  r: Repo, out: Out, upstream: string | null, onto: string | null,
+  opts: { interactive?: boolean; autosquash?: boolean } = {},
+) {
   guardOperation(r, "rebase");
   const st = getStatus(r);
   if (st.unstaged.length) fail("error: cannot rebase: You have unstaged changes.\nerror: Please commit or stash them.");
   if (st.staged.length) fail("error: cannot rebase: Your index contains uncommitted changes.\nerror: Please commit or stash them.");
   const orig = needHead(r);
   const branch = currentBranch(r);
-  const picks = between(r, upstream, orig).filter((c) => c.parents.length < 2).reverse();
-  const linear = !between(r, upstream, orig).some((c) => c.parents.length > 1);
-  if (isAncestor(r, onto, orig) && linear && mergeBase(r, upstream, orig) === onto)
+  const mine = between(r, upstream ?? undefined, orig);
+  const picks = mine.filter((c) => c.parents.length < 2).reverse();
+  const linear = picks.length === mine.length;
+  let todo = picks.map((c): Pick => ({ action: "pick", id: c.id }));
+  if (opts.autosquash) todo = autosquash(r, todo);
+  if (opts.interactive) {
+    const lines = todo.map((t) => `${t.action} ${short(t.id)} # ${subject(r.commits[t.id])}`);
+    const range = `${upstream ? `${short(upstream)}..` : ""}${short(orig)}${onto ? ` onto ${short(onto)}` : ""}`;
+    const text = `${lines.join("\n") || "noop"}\n\n# Rebase ${range} (${plural(todo.length, "command")})\n#${TODO_HELP}`;
+    return openEditor(r, out, "rebase-merge/git-rebase-todo", text, { type: "todo", upstream, onto });
+  }
+  const tidy = !todo.some((t) => t.action !== "pick");
+  if (onto && upstream && isAncestor(r, onto, orig) && linear && tidy && mergeBase(r, upstream, orig) === onto)
     return out.say(branch ? `Current branch ${branch} is up to date.` : "HEAD is up to date.");
-  switchTree(r, treeOf(r, orig), treeOf(r, onto), "checkout");
-  r.origHead = orig;
-  r.head = { kind: "detached", id: onto };
-  logRef(r, onto, `rebase (start): checkout ${short(onto)}`);
-  r.op = { type: "rebase", orig, todo: picks.map((c) => c.id), current: null, branch };
-  runSequence(r, out);
+  startRebase(r, out, onto, todo);
+}
+
+/* ---------- choosing hunks: git add -p ---------- */
+
+const patchEdits = (r: Repo, path: string) => edits(toLines(r.index[path]), toLines(r.work[path]));
+
+function startPatch(r: Repo, out: Out, specs: string[]) {
+  const files = getStatus(r).unstaged
+    .filter((c) => c.kind === "modified" && (!specs.length || specs.some((s) => matchPath(s, c.path))))
+    .map((c) => c.path);
+  if (!files.length) return out.say("No changes.");
+  r.prompt = { files, hunks: [], total: 0, accepted: [] };
+  openPatchFile(r, out);
+}
+
+function openPatchFile(r: Repo, out: Out) {
+  const p = r.prompt!;
+  const path = p.files[0];
+  if (!path) return void (r.prompt = null);
+  p.hunks = hunkBlocks(changeBlocks(patchEdits(r, path)));
+  p.total = p.hunks.length;
+  p.accepted = [];
+  out.add(diffFile(path, r.index[path], r.work[path]).slice(0, 3));
+  showPatchHunk(r, out);
+}
+
+function showPatchHunk(r: Repo, out: Out) {
+  const p = r.prompt!;
+  const list = patchEdits(r, p.files[0]);
+  const blocks = changeBlocks(list);
+  const hunk = p.hunks[0];
+  out.add(showHunk(list, blocks[hunk[0]][0], blocks[hunk[hunk.length - 1]][1]));
+}
+
+export function patchQuestion(p: PatchPrompt): string {
+  const split = p.hunks[0].length > 1 ? ",s" : "";
+  return `(${p.total - p.hunks.length + 1}/${p.total}) Stage this hunk [y,n,q,a,d${split},?]?`;
+}
+
+/** Take one answer to the question `git add -p` is asking. */
+export function answerPatch(r: Repo, answer: string, out: Out) {
+  const p = r.prompt!;
+  const path = p.files[0];
+  const key = answer.trim().toLowerCase()[0];
+  if (key === "s" && p.hunks[0].length > 1) {
+    const [first, ...rest] = p.hunks;
+    p.hunks = [...first.map((b) => [b]), ...rest];
+    p.total += first.length - 1;
+    out.say(`Split into ${first.length} hunks.`);
+    return showPatchHunk(r, out);
+  }
+  if (!key || !"ynqad".includes(key)) {
+    out.say("y - stage this hunk\nn - do not stage this hunk\nq - quit; do not stage this hunk or any of the remaining ones\na - stage this hunk and all later hunks in the file\nd - do not stage this hunk or any of the later hunks in the file\ns - split the current hunk into smaller hunks\n? - print help", "dim");
+    return showPatchHunk(r, out);
+  }
+  if (key === "y") p.accepted.push(...p.hunks[0]);
+  if (key === "a") p.accepted.push(...p.hunks.flat());
+  p.hunks = key === "y" || key === "n" ? p.hunks.slice(1) : [];
+  if (p.hunks.length) return showPatchHunk(r, out);
+  const list = patchEdits(r, path);
+  const blocks = changeBlocks(list);
+  const taken = (i: number) => p.accepted.some((b) => i >= blocks[b][0] && i <= blocks[b][1]);
+  if (p.accepted.length)
+    r.index[path] = fromLines(list.filter((e, i) => (e.op === " " ? true : e.op === "+" ? taken(i) : !taken(i))).map((e) => e.text));
+  p.files = key === "q" ? [] : p.files.slice(1);
+  openPatchFile(r, out);
 }
 
 /* ---------- the commands ---------- */
@@ -706,9 +1002,9 @@ export const COMMANDS: Record<string, Command> = {
       const url = rest[0] ?? fail("fatal: You must specify a repository to clone.");
       if (r.initialized) fail("fatal: this folder is already a git repository, so there is nowhere to clone into.");
       const host = r.hosted[url] ?? fail(`remote: Repository not found.\nfatal: repository '${url}' not found`);
-      const dir = rest[1] && rest[1] !== "." ? rest[1] : url.replace(/\/$/, "").split("/").pop()!.replace(/\.git$/, "");
+      const dir = rest[1] === "." ? r.dir : rest[1] ? rest[1] : url.replace(/\/$/, "").split("/").pop()!.replace(/\.git$/, "");
       out.say(`Cloning into '${dir}'...`);
-      Object.assign(r, { dir, initialized: true, work: {}, index: {} });
+      Object.assign(r, { dir, mainDir: dir, cwd: "", initialized: true, work: {}, index: {}, dirs: [] });
       r.remotes.origin = url;
       for (const [b, id] of Object.entries(host.branches)) r.remoteRefs[`origin/${b}`] = id;
       Object.assign(r.tags, host.tags);
@@ -748,6 +1044,7 @@ export const COMMANDS: Record<string, Command> = {
     run(r, argv, out) {
       const args = parse("status", argv, { flags: ["-s", "--short", "-b", "--branch"] });
       const st = getStatus(r);
+      const rel = (p: string) => relativePath(r.cwd, p) || "./";
       const untracked = new Set<string>();
       for (const p of st.untracked) {
         // Collapse a folder that holds nothing tracked, as git does.
@@ -773,8 +1070,8 @@ export const COMMANDS: Record<string, Command> = {
           rows[p] = ours === undefined ? "DU" : theirs === undefined ? "UD" : base === undefined ? "AA" : "UU";
         }
         if (args.has("-b", "--branch")) out.say(`## ${currentBranch(r) ?? "HEAD (no branch)"}`);
-        Object.keys(rows).sort().forEach((p) => out.say(`${rows[p]} ${moved.from[p] ? `${moved.from[p]} -> ` : ""}${p}`));
-        return untracked.forEach((p) => out.say(`?? ${p}`));
+        Object.keys(rows).sort().forEach((p) => out.say(`${rows[p]} ${moved.from[p] ? `${rel(moved.from[p])} -> ` : ""}${rel(p)}`));
+        return untracked.forEach((p) => out.say(`?? ${rel(p)}`));
       }
       const branch = currentBranch(r);
       if (r.op?.type === "rebase") out.say(`interactive rebase in progress; onto ${short(needHead(r))}`);
@@ -796,6 +1093,11 @@ export const COMMANDS: Record<string, Command> = {
           );
         else {
           const rebasing = type === "rebase";
+          if (r.op.stopped)
+            out.say(
+              `You are currently editing a commit while rebasing${r.op.branch ? ` branch '${r.op.branch}'` : ""} on '${short(needHead(r))}'.\n  (use "git commit --amend" to amend the current commit)\n  (use "git rebase --continue" once you are satisfied with your changes)\n`,
+            );
+          else
           out.say(
             (rebasing
               ? `You are currently rebasing${r.op.branch ? ` branch '${r.op.branch}'` : ""} on '${short(needHead(r))}'.`
@@ -805,7 +1107,7 @@ export const COMMANDS: Record<string, Command> = {
           );
         }
       }
-      const label = (c: { kind: string; path: string }) => `        ${(c.kind + ":").padEnd(12)}${c.path}`;
+      const label = (c: { kind: string; path: string }) => `        ${(c.kind + ":").padEnd(12)}${rel(c.path)}${isLink(r.index[c.path]) && c.kind === "modified" ? " (new commits)" : ""}`;
       // Git leaves this hint out during a merge or cherry-pick, where unstaging is rarely what you want.
       const unstage = r.op?.type === "merge" || r.op?.type === "cherry-pick" ? "" : `\n  (use "git ${headId(r) ? "restore --staged" : "rm --cached"} <file>..." to unstage)`;
       if (st.staged.length) {
@@ -814,7 +1116,7 @@ export const COMMANDS: Record<string, Command> = {
         for (const c of st.staged) {
           if (moved.gone.has(c.path)) continue;
           const from = moved.from[c.path];
-          out.say(from ? label({ kind: "renamed", path: `${from} -> ${c.path}` }) : label(c), "add");
+          out.say(from ? label({ kind: "renamed", path: c.path }).replace(rel(c.path), `${rel(from)} -> ${rel(c.path)}`) : label(c).replace(" (new commits)", ""), "add");
         }
         out.say("");
       }
@@ -824,7 +1126,7 @@ export const COMMANDS: Record<string, Command> = {
         for (const p of st.conflicts) {
           const { ours, theirs, base } = r.conflicts[p];
           const kind = ours === undefined ? "deleted by us:" : theirs === undefined ? "deleted by them:" : base === undefined ? "both added:" : "both modified:";
-          out.say(`        ${kind.padEnd(17)}${p}`, "del");
+          out.say(`        ${kind.padEnd(17)}${rel(p)}`, "del");
         }
         out.say("");
       }
@@ -836,7 +1138,7 @@ export const COMMANDS: Record<string, Command> = {
       }
       if (untracked.size) {
         out.say('Untracked files:\n  (use "git add <file>..." to include in what will be committed)');
-        untracked.forEach((p) => out.say(`        ${p}`, "del"));
+        untracked.forEach((p) => out.say(`        ${rel(p)}`, "del"));
         out.say("");
       }
       if (st.staged.length) return;
@@ -848,10 +1150,11 @@ export const COMMANDS: Record<string, Command> = {
   },
 
   add: {
-    usage: "git add <file>...  |  git add .",
+    usage: "git add <file>...  |  git add .  |  git add -p [<file>]",
     summary: "Stage changes for the next commit",
     run(r, argv, out) {
-      const args = parse("add", argv, { flags: ["-A", "--all", "-u", "--update", "-f", "--force", "-v"] });
+      const args = parse("add", argv, { flags: ["-A", "--all", "-u", "--update", "-f", "--force", "-v", "-p", "--patch", "-N", "--intent-to-add"] });
+      if (args.has("-p", "--patch")) return startPatch(r, out, [...args.rest, ...(args.paths ?? [])]);
       const everything = args.has("-A", "--all", "-u", "--update");
       const specs = [...args.rest, ...(args.paths ?? [])];
       if (!specs.length && !everything)
@@ -883,14 +1186,15 @@ export const COMMANDS: Record<string, Command> = {
   },
 
   commit: {
-    usage: 'git commit -m "<message>"  |  git commit --amend [--no-edit]',
+    usage: 'git commit [-a] [-m "<message>"]  |  --amend [--no-edit]  |  --fixup=<commit>',
     summary: "Record the staged changes as a new commit",
     run(r, argv, out) {
       const args = parse("commit", argv, {
-        flags: ["-a", "--all", "--amend", "--no-edit", "--allow-empty", "-q", "-v"],
-        values: ["-m", "--message"],
+        flags: ["-a", "--all", "--amend", "--no-edit", "--allow-empty", "-q", "-v", "--no-verify", "-n"],
+        values: ["-m", "--message", "--fixup", "--squash", "--author"],
       });
       const specs = [...args.rest, ...(args.paths ?? [])];
+      const before = { index: { ...r.index }, conflicts: { ...r.conflicts } };
       if (args.has("-a", "--all") || specs.length) {
         const known = [...Object.keys(r.index), ...Object.keys(r.conflicts)];
         for (const p of specs.length ? selectPaths(specs, known) : known) {
@@ -901,11 +1205,15 @@ export const COMMANDS: Record<string, Command> = {
       }
       requireNoConflicts(r, "Committing");
       const given = [...args.all("-m"), ...args.all("--message")];
+      for (const kind of ["fixup", "squash"]) {
+        const rev = args.get(`--${kind}`);
+        if (rev) given.unshift(`${kind}! ${subject(r.commits[mustResolve(r, rev)])}`);
+      }
       if (given.some((m) => !m.trim())) fail("Aborting commit due to empty commit message.");
       const head = headId(r);
       const amend = args.has("--amend");
       if (amend && !head) fail("fatal: You have nothing to amend.");
-      if (amend && r.op) fail(`fatal: You are in the middle of a ${r.op.type} -- cannot amend.`);
+      if (amend && r.op && !(r.op.type === "rebase" && !r.op.current)) fail(`fatal: You are in the middle of a ${r.op.type} -- cannot amend.`);
       const picking = r.op && r.op.type !== "merge" && r.op.current ? r.commits[r.op.current] : null;
       const preset = r.op?.type === "merge" ? r.op.message
         : picking ? (r.op!.type === "revert" ? revertMessage(picking) : picking.message)
@@ -917,13 +1225,30 @@ export const COMMANDS: Record<string, Command> = {
         return COMMANDS.status.run(r, [], out);
       }
       const message = given.length ? given.join("\n\n") : preset;
-      if (!message)
-        return fail('error: real git would open a text editor here. This terminal has none,\nso pass the message inline: git commit -m "Describe the change"');
-      if (amend && !given.length && !args.has("--no-edit"))
-        out.say("(no editor here, so the old message was kept. Use -m to change it)", "dim");
+      if (!args.has("--no-verify", "-n") && !runHook(r, "pre-commit", out)) {
+        Object.assign(r, before);
+        return;
+      }
+      if (!message || (amend && !given.length && !args.has("--no-edit"))) {
+        const st = getStatus(r);
+        const list = st.staged.map((c) => `#\t${c.kind}: ${c.path}`).join("\n");
+        // Nothing is staged for good until the message is saved, just as in git.
+        Object.assign(r, before);
+        return openEditor(
+          r, out, "COMMIT_EDITMSG",
+          `${message ?? ""}\n${EDIT_NOTE} On branch ${currentBranch(r) ?? "(detached)"}\n# Changes to be committed:\n${list}\n#\n`,
+          { type: "commit", argv: argv.includes("--") ? [...argv.slice(0, argv.indexOf("--")), ...argv.slice(argv.indexOf("--") + 1)] : argv },
+        );
+      }
+      r.lastMessage = message;
+      if (!args.has("--no-verify", "-n") && !runHook(r, "commit-msg", out)) {
+        Object.assign(r, before);
+        return;
+      }
       const parents = amend ? r.commits[head!].parents : head ? [head] : [];
       if (r.op?.type === "merge") parents.push(r.op.theirs);
-      const id = createCommit(r, [...parents], message, r.index);
+      const id = createCommit(r, [...parents], message, r.index, args.get("--author")?.replace(/ *<.*/, "") ?? (amend ? r.commits[head!].author : undefined));
+      if (amend && r.op && r.op.type !== "merge") r.op.stopped = id;
       const kind = amend ? " (amend)" : !head ? " (initial)" : r.op?.type === "merge" ? " (merge)" : "";
       moveHead(r, id, `commit${kind}: ${message.split("\n")[0]}`);
       if (r.op?.type === "merge") r.op = null;
@@ -965,7 +1290,7 @@ export const COMMANDS: Record<string, Command> = {
       const max = args.get("-n", "--max-count");
       if (max !== undefined) list = list.slice(0, Number(max));
       if (args.has("--reverse")) list.reverse();
-      const refs = refsAt(r);
+      const refs = out.piped && !args.has("--decorate") ? {} : refsAt(r);
       const columns: string[] = [];
       const shown = new Set(list.map((c) => c.id));
       list.forEach((c, n) => {
@@ -1086,6 +1411,8 @@ export const COMMANDS: Record<string, Command> = {
             continue;
           }
           const id = r.branches[name] ?? fail(`error: branch '${name}' not found`);
+          const other = branchInUse(r, name);
+          if (other) fail(`error: cannot delete branch '${name}' used by worktree at '~/${other}'`);
           if (name === here) fail(`error: cannot delete branch '${name}' used by worktree at '~/${r.dir}'`);
           const target = r.remoteRefs[r.upstream[name]] ?? headId(r);
           if (!args.has("-D", "-f", "--force") && !(target && isAncestor(r, id, target)))
@@ -1182,7 +1509,7 @@ export const COMMANDS: Record<string, Command> = {
     run(r, argv, out) {
       const args = parse("merge", argv, {
         flags: ["--no-ff", "--ff-only", "--ff", "--squash", "--abort", "--continue", "--no-commit", "--no-edit"],
-        values: ["-m"],
+        values: ["-m", "-X", "--strategy-option"],
       });
       if (args.has("--abort", "--continue")) {
         const op = r.op;
@@ -1204,22 +1531,31 @@ export const COMMANDS: Record<string, Command> = {
         ffOnly: args.has("--ff-only"),
         squash: args.has("--squash"),
         noCommit: args.has("--no-commit"),
+        favor: favorOf(args.get("-X", "--strategy-option")),
         log: `merge ${name}`,
       });
     },
   },
 
   rebase: {
-    usage: "git rebase <branch>  |  --continue  |  --skip  |  --abort",
+    usage: "git rebase [-i] [--autosquash] <branch>  |  --continue  |  --skip  |  --abort",
     summary: "Replay your commits on top of another branch",
     run(r, argv, out) {
-      const args = parse("rebase", argv, { flags: ["--continue", "--abort", "--skip"], values: ["--onto"] });
+      const args = parse("rebase", argv, {
+        flags: ["--continue", "--abort", "--skip", "-i", "--interactive", "--autosquash", "--no-autosquash", "--root"],
+        values: ["--onto"],
+      });
       if (sequencerFlags(r, out, args, "rebase")) return;
+      const opts = {
+        interactive: args.has("-i", "--interactive"),
+        autosquash: args.has("--autosquash") || (r.config["rebase.autosquash"] === "true" && !args.has("--no-autosquash")),
+      };
+      if (args.has("--root")) return rebaseOnto(r, out, null, null, opts);
       if (args.rest[1]) switchTo(r, new Out(), args.rest[1], { detach: false, allowCommit: true, force: false });
       const name = args.rest[0] ?? r.upstream[currentBranch(r) ?? ""] ?? fail("fatal: There is no tracking information for the current branch.");
       const upstream = resolve(r, name) ?? fail(`fatal: invalid upstream '${name}'`);
       const onto = args.get("--onto");
-      rebaseOnto(r, out, upstream, onto ? mustResolve(r, onto) : upstream);
+      rebaseOnto(r, out, upstream, onto ? mustResolve(r, onto) : upstream, opts);
     },
   },
 
@@ -1227,7 +1563,7 @@ export const COMMANDS: Record<string, Command> = {
     usage: "git cherry-pick <commit>...  |  --continue  |  --abort",
     summary: "Copy a commit onto the current branch",
     run(r, argv, out) {
-      const args = parse("cherry-pick", argv, { flags: ["--continue", "--abort", "--skip"] });
+      const args = parse("cherry-pick", argv, { flags: ["--continue", "--abort", "--skip", "-n", "--no-commit", "-x"], values: ["-m", "--mainline"] });
       if (sequencerFlags(r, out, args, "cherry-pick")) return;
       startPicks(r, out, args, "cherry-pick");
     },
@@ -1237,7 +1573,7 @@ export const COMMANDS: Record<string, Command> = {
     usage: "git revert <commit>  |  --continue  |  --abort",
     summary: "Add a new commit that undoes an old one",
     run(r, argv, out) {
-      const args = parse("revert", argv, { flags: ["--continue", "--abort", "--skip", "--no-edit"] });
+      const args = parse("revert", argv, { flags: ["--continue", "--abort", "--skip", "--no-edit", "-n", "--no-commit"], values: ["-m", "--mainline"] });
       if (sequencerFlags(r, out, args, "revert")) return;
       startPicks(r, out, args, "revert");
     },
@@ -1308,13 +1644,21 @@ export const COMMANDS: Record<string, Command> = {
     run(r, argv, out) {
       const sub = argv[0] && !argv[0].startsWith("-") ? argv[0] : "push";
       const args = parse("stash", argv[0] === sub ? argv.slice(1) : argv, {
-        flags: ["-u", "--include-untracked", "-p", "--stat"],
+        flags: ["-u", "--include-untracked", "-p", "--stat", "--index"],
         values: ["-m", "--message"],
       });
       const n = Number(/\d+/.exec(args.rest[0] ?? "0")?.[0] ?? 0);
       const entry = () => r.stash[n] ?? fail(r.stash.length ? `error: stash@{${n}} is not a valid reference` : "No stash entries found.");
       if (sub === "list") return r.stash.forEach((s, i) => out.say(`stash@{${i}}: ${s.message}`));
-      if (sub === "pop" || sub === "apply") return stashApply(r, out, n, sub === "pop");
+      if (sub === "pop" || sub === "apply") {
+        const { index, base } = r.stash[n] ?? {};
+        stashApply(r, out, n, sub === "pop");
+        if (args.has("--index") && out.ok) for (const p of changedPaths(treeOf(r, base), index)) {
+          if (index[p] === undefined) delete r.index[p];
+          else r.index[p] = index[p];
+        }
+        return;
+      }
       if (sub === "clear") return void (r.stash = []);
       if (sub === "drop") {
         entry();
@@ -1332,17 +1676,23 @@ export const COMMANDS: Record<string, Command> = {
       const extra = args.has("-u", "--include-untracked") ? st.untracked : [];
       if (st.clean && !extra.length) return out.say("No local changes to save");
       const where = currentBranch(r) ?? "(no branch)";
+      const specs = sub === "push" ? [...args.rest, ...(args.paths ?? [])] : [];
+      const only = specs.length ? new Set(selectPaths(specs, [...Object.keys(r.index), ...extra])) : null;
       const message = args.get("-m", "--message") ?? (sub === "save" ? args.rest.join(" ") : "");
       const work: Tree = {};
-      for (const p of Object.keys(r.index)) if (r.work[p] !== undefined) work[p] = r.work[p];
+      for (const p of Object.keys(r.index)) {
+        const text = only && !only.has(p) ? headTree(r)[p] : r.work[p];
+        if (text !== undefined) work[p] = text;
+      }
       const untracked: Tree = {};
-      for (const p of extra) {
+      for (const p of extra.filter((x) => !only || only.has(x))) {
         untracked[p] = r.work[p];
         delete r.work[p];
       }
       const text = message ? `On ${where}: ${message}` : `WIP on ${where}: ${short(head)} ${subject(r.commits[head])}`;
-      r.stash.unshift({ message: text, base: head, work, untracked });
-      hardReset(r, headTree(r));
+      r.stash.unshift({ message: text, base: head, index: { ...r.index }, work, untracked });
+      if (only) restorePaths(r, [...only].filter((p) => p in r.index), headTree(r), { index: true, work: true });
+      else hardReset(r, headTree(r));
       out.say(`Saved working directory and index state ${text}`);
     },
   },
@@ -1362,7 +1712,8 @@ export const COMMANDS: Record<string, Command> = {
       }
       if (r.tags[name] && !args.has("-f")) fail(`fatal: tag '${name}' already exists`);
       checkBranchName(r, name);
-      if (args.has("-a") && args.get("-m") === undefined) fail('error: an annotated tag needs a message: git tag -a <name> -m "<message>"');
+      if (args.has("-a") && args.get("-m") === undefined)
+        return openEditor(r, out, "TAG_EDITMSG", `\n#\n# Write a message for tag:\n#   ${name}\n# Lines starting with '#' will be ignored.\n`, { type: "tag", argv });
       r.tags[name] = mustResolve(r, rev ?? "HEAD");
       if (args.get("-m") !== undefined) r.tagNotes[name] = args.get("-m")!;
     },
@@ -1451,12 +1802,13 @@ export const COMMANDS: Record<string, Command> = {
     summary: "Upload your commits to a remote",
     run(r, argv, out) {
       const args = parse("push", argv, {
-        flags: ["-u", "--set-upstream", "-f", "--force", "--force-with-lease", "--delete", "-d", "--tags", "--all"],
+        flags: ["-u", "--set-upstream", "-f", "--force", "--force-with-lease", "--delete", "-d", "--tags", "--all", "--no-verify"],
       });
       const here = currentBranch(r);
       const up = here ? r.upstream[here] : undefined;
       const remote = args.rest[0] ?? up?.split("/")[0] ?? "origin";
       const { url, host } = server(r, remote);
+      if (!args.has("--no-verify") && !runHook(r, "pre-push", out)) return out.say(`error: failed to push some refs to '${url}'`, "err");
       const specs = args.rest.slice(1);
       const news: string[] = [];
       if (args.has("--delete", "-d")) specs.forEach((s, i) => (specs[i] = ":" + s));
@@ -1695,6 +2047,7 @@ function unstagedAfterReset(r: Repo, out: Out) {
 }
 
 function startPicks(r: Repo, out: Out, args: Args, type: "cherry-pick" | "revert") {
+  const mainline = args.get("-m", "--mainline");
   if (!args.rest.length) fail(`usage: ${COMMANDS[type].usage}`);
   guardOperation(r, type);
   const todo = args.rest.flatMap((rev) => {
@@ -1703,8 +2056,15 @@ function startPicks(r: Repo, out: Out, args: Args, type: "cherry-pick" | "revert
     return type === "revert" ? list : list.reverse();
   });
   for (const id of todo)
-    if (r.commits[id].parents.length > 1)
+    if (r.commits[id].parents.length > 1 && !mainline)
       fail(`error: commit ${id} is a merge but no -m option was given.\nfatal: ${type} failed`);
-  r.op = { type, orig: needHead(r), todo, current: null, branch: null };
+    else if (mainline && !r.commits[id].parents[Number(mainline) - 1])
+      fail(`error: commit ${id} does not have parent ${mainline}\nfatal: ${type} failed`);
+  r.op = {
+    type, orig: needHead(r), todo: todo.map((id) => ({ action: "pick", id })), current: null, branch: null,
+    mainline: mainline ? Number(mainline) : undefined,
+    noCommit: args.has("-n", "--no-commit"),
+    note: args.has("-x"),
+  };
   runSequence(r, out);
 }

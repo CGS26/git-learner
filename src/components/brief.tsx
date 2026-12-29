@@ -7,17 +7,19 @@ import { Inline, Prose } from "@/components/prose";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { lessons, problems } from "@/lib/course";
 import type { Session } from "@/lib/course/session";
-import type { Exercise, Lesson, Problem, SessionEvent } from "@/lib/course/types";
+import type { Exercise, Lesson, Move, Problem } from "@/lib/course/types";
 import { openHint } from "@/lib/progress";
 import { cn } from "@/lib/utils";
 
-function Answer({ events }: { events: SessionEvent[] }) {
+function Answer({ events }: { events: Move[] }) {
   return (
     <div className="flex flex-col gap-2 rounded-md bg-ink p-4 font-mono text-sm leading-6 text-background">
       {events.map((e, i) =>
         "cmd" in e ? (
           <code key={i} className="break-words whitespace-pre-wrap">{e.cmd}</code>
-        ) : (
+        ) : "say" in e ? (
+          <p key={i} className="border-l-4 border-pine-line pl-4 font-sans"><Inline text={e.say} /></p>
+        ) : "editor" in e ? null : (
           <div key={i}>
             <span className="font-sans text-[#9dbdb0]">Edit {e.file} so that it reads:</span>
             <pre className="mt-1 border-l-4 border-pine-line pl-4 break-words whitespace-pre-wrap">{e.text}</pre>
@@ -60,14 +62,14 @@ function Finished({ title, text, next }: { title: string; text: string; next: { 
   );
 }
 
-function LessonStep({ step, state, last }: { step: Lesson["steps"][number]; state: "done" | "now" | "later"; last: boolean }) {
+function LessonStep({ step, state, first, last }: { step: Lesson["steps"][number]; state: "done" | "now" | "later"; first: boolean; last: boolean }) {
   const [shown, setShown] = useState(false);
   const item = useRef<HTMLLIElement>(null);
   const isNow = state === "now";
   useEffect(() => {
-    // On small screens the brief scrolls with the page, and moving it would hide the terminal.
-    if (isNow && window.matchMedia("(min-width: 1024px)").matches) item.current?.scrollIntoView({ block: "nearest" });
-  }, [isNow]);
+    // The first step would scroll the title away.
+    if (isNow && !first) item.current?.scrollIntoView({ block: "nearest" });
+  }, [isNow, first]);
   return (
     <li ref={item} aria-current={isNow ? "step" : undefined} className="relative flex scroll-my-8 gap-4 pb-6">
       {!last && <span className={cn("absolute top-0 bottom-0 left-2.5 w-1", state === "done" ? "bg-pine" : "bg-border")} aria-hidden />}
@@ -100,6 +102,7 @@ function LessonBrief({ lesson, session }: { lesson: Lesson; session: Session }) 
             key={i}
             step={step}
             state={i < session.step ? "done" : i === session.step ? "now" : "later"}
+            first={i === 0}
             last={i === lesson.steps.length - 1}
           />
         ))}
@@ -182,6 +185,8 @@ export function Brief({ exercise, session, hintsOpen, className }: { exercise: E
               <li><Inline text="`git help` lists every command that works here" /></li>
               <li><Inline text="`git remote add origin <address>`, then push" /></li>
               <li><Inline text="Two branches that edit the same line, then a merge" /></li>
+              <li><Inline text="`git worktree add ../second`, then `cd ../second`" /></li>
+              <li><Inline text="`git rebase -i HEAD~2`, once you have a few commits" /></li>
               <li><Inline text="`git reset --hard`, then rescue it with `git reflog`" /></li>
             </ul>
           </div>

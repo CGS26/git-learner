@@ -25,5 +25,5 @@ it("handles quotes, chains and redirects", () => {
   expect(run(world().repo, "git nope && rm app.js").repo.work["app.js"]).toBe("a\n");
   expect(run(world().repo, "git nope ; rm app.js").repo.work["app.js"]).toBeUndefined();
   expect(text('echo "open')).toContain("no closing");
-  expect(text("cat app.js | wc")).toContain("no pipes");
+  expect(text("cat app.js docs/read.md | wc -l")).toBe("2");
 });

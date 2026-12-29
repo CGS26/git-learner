@@ -24,7 +24,7 @@ const listeners = new Set<() => void>();
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isEvent = (e: unknown): e is SessionEvent =>
-  isObject(e) && (typeof e.cmd === "string" || (typeof e.file === "string" && typeof e.text === "string"));
+  isObject(e) && (typeof e.cmd === "string" || typeof e.editor === "string" || (typeof e.file === "string" && typeof e.text === "string"));
 
 function pick<T>(source: unknown, ok: (v: unknown) => v is T): Record<string, T> {
   if (!isObject(source)) return {};
